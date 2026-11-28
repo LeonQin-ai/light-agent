@@ -10,6 +10,9 @@ typedef enum llm_video_input {
 
 llm_video_input llm_video_input_kind(const route *rt);
 
+/* Nonzero for the integrated video routes that produce native dialogue audio. */
+int llm_video_supports_native_dialogue(const route *rt);
+
 /* 0 accepted; -1 definite rejection, retry is safe; -2 uncertain whether the
  * service accepted the submission, so do not automatically submit again. */
 int llm_video_submit(const route *rt, const char *prompt, int seconds,

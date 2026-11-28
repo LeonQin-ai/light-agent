@@ -83,6 +83,7 @@ class ShotAudio(NamedTuple):
     gain: float = 1.0
     silence: bool = False
     delivery: Optional[str] = None
+    native: bool = False
 
     def frames(self, kind):
         duration = self.duration if self.duration is not None else 3 if kind in ("action", "card") else 0
@@ -753,7 +754,7 @@ def mix_timeline_audio(plan):
         start, end = boundaries[index:index + 2]
         voice = shot["audio"][:end - start]
         if len(voice):
-            if shot["sound"].delivery is not None:
+            if not shot["sound"].native and shot["sound"].delivery is not None:
                 voice = voice * DELIVERY[shot["sound"].delivery][2]
             mixed[start:start + len(voice)] *= 0.55
             mixed[start:start + len(voice)] += voice
@@ -842,8 +843,24 @@ def clip_manifest(directory, storyboard):
     return manifest, seconds
 
 
+def decode_clip_audio(path, seconds, index):
+    """Decode a provider's dialogue track at the original picture time."""
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    cmd = [ff, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror",
+           "-protocol_whitelist", "file,pipe", "-f", "mov", "-i", path, "-map", "0:a:0",
+           "-af", "aresample=%d:async=1:first_pts=0" % SR,
+           "-ac", "1", "-t", str(seconds), "-f", "f32le", "-"]
+    result = subprocess.run(cmd, capture_output=True, timeout=30)
+    if result.returncode:
+        raise ValueError("第 %d 镜的原声缺失或无法解码，请重新生成该镜的有声视频" % index)
+    data = np.frombuffer(result.stdout, dtype="<f4")[:seconds * SR]
+    if len(data) < SR // 2 or not np.isfinite(data).all() or np.max(np.abs(data)) < 0.001:
+        raise ValueError("第 %d 镜的原声为空或静音，请核对生成结果" % index)
+    return data
+
+
 def decode_clip(path, target_frames):
-    """Yield normalized portrait frames, excluding the video provider's audio."""
+    """Yield normalized portrait frames."""
     if not path.lower().endswith(".mp4") or not os.path.isfile(path):
         raise ValueError("缺少 MP4 片段：%s" % path)
     ff = imageio_ffmpeg.get_ffmpeg_exe()
@@ -1030,7 +1047,10 @@ def story_audio_options(doc):
             raise ValueError("第 %d 镜的静默不能与台词、环境声或音效同时使用" % index)
         if delivery is not None and (kind != "dialogue" or not isinstance(delivery, str) or delivery not in DELIVERY):
             raise ValueError("第 %d 镜的 delivery_mode 仅支持对白中的 soft、low 或 urgent" % index)
-        shots.append(ShotAudio(duration, ambience, effect, bridge, gain, silence, delivery))
+        native = shot.get("dialogue_audio") == "native"
+        if "dialogue_audio" in shot and (not native or not dialogue_mode or kind != "dialogue"):
+            raise ValueError("第 %d 镜的 dialogue_audio 仅支持对白镜头使用 native" % index)
+        shots.append(ShotAudio(duration, ambience, effect, bridge, gain, silence, delivery, native))
     shots.append(ShotAudio())
     return dialogue_mode, show_cards, shots
 
@@ -1056,11 +1076,18 @@ def cmd_tts(args):
     if not isinstance(cast, dict):
         raise ValueError("voice_cast 必须是角色与音色设置的映射")
     video_seconds = args.clip_seconds if dialogue_mode else None
+    native_shots = any(shot.native for shot in shots)
+    if native_shots and not video_seconds:
+        raise ValueError("模型原声仅支持视频分镜")
     durations = [shot.clip_seconds(video_seconds, index) if video_seconds else 0
                  for index, shot in enumerate(shots)]
     grouped = {}
     entries = [None] * len(lines)
     for index, (kind, text, speaker) in enumerate(lines):
+        if shots[index].native:
+            entries[index] = dict(kind=kind, samples=0, frames=durations[index] * FPS,
+                                  speaker=speaker, dialogue_audio="native")
+            continue
         if kind in ("action", "card") or (dialogue_mode and kind in ("title", "end")):
             frames = durations[index] * FPS or shots[index].frames(kind) or (34 if kind == "title" else 28)
             entries[index] = dict(kind=kind, samples=0, frames=frames)
@@ -1123,7 +1150,8 @@ def cmd_tts(args):
         raise RuntimeError("配音未完成，失败条目 %s；成功的音频已保存，重试时继续" % failed)
     with tempfile.TemporaryDirectory(dir=args.out, prefix=".audio-manifest-") as staging:
         pending = os.path.join(staging, "audio.json")
-        audio_manifest = dict(ep=ep, sr=SR, fps=FPS, entries=entries, provider="edge-tts")
+        audio_manifest = dict(ep=ep, sr=SR, fps=FPS, entries=entries,
+                              provider=("mixed" if grouped else "video") if native_shots else "edge-tts")
         if dialogue_mode:
             audio_manifest.update(audio_mode="dialogue", storyboard_digest=storyboard_digest)
         save_json(pending, audio_manifest)
@@ -1136,6 +1164,8 @@ def cmd_compose(args):
     doc, storyboard_digest = load_storyboard(args.shots)
     dialogue_mode, show_cards, shot_audio = story_audio_options(doc)
     video_mode = args.clips is not None
+    if not video_mode and any(shot.native for shot in shot_audio):
+        raise ValueError("模型原声仅支持视频分镜")
     if video_mode:
         pj, clip_seconds = clip_manifest(args.clips, args.shots)
         visual_dir = args.clips
@@ -1162,6 +1192,8 @@ def cmd_compose(args):
         if (panel.get("role") != expected["role"] or
                 panel.get("kind") != expected["kind"] or
                 audio.get("kind") != expected["kind"] or
+                (panel.get("dialogue_audio") == "native") != shot_audio[index].native or
+                (audio.get("dialogue_audio") == "native") != shot_audio[index].native or
                 type(audio.get("frames")) is not int or audio["frames"] <= 0):
             raise ValueError("分镜、画面与音轨顺序或帧数不一致，清单条目 %d" % index)
 
@@ -1171,7 +1203,7 @@ def cmd_compose(args):
     for i in active_entries:
         e, ae = entries[i], audio_entries[i]
         is_card = ae["kind"] == "card"
-        if ae["kind"] in ("action", "card") or (dialogue_mode and ae["kind"] in ("title", "end")):
+        if shot_audio[i].native or ae["kind"] in ("action", "card") or (dialogue_mode and ae["kind"] in ("title", "end")):
             data = np.empty(0, dtype=np.float32)
         else:
             wav_path = manifest_asset(args.audio, ae["file"])
@@ -1202,6 +1234,8 @@ def cmd_compose(args):
             visual = dict(card=card_frame(card.get("subtitle", card.get("text"))))
         elif video_mode:
             visual = dict(clip=manifest_asset(visual_dir, e["file"]), clip_frames=clip_frames)
+            if shot_audio[i].native:
+                data = decode_clip_audio(visual["clip"], seconds, i)
         else:
             visual_path = manifest_asset(visual_dir, e["file"])
             bgr = cv2.imdecode(np.fromfile(visual_path, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -1280,6 +1314,8 @@ def cmd_compose(args):
             rec.update(visual_mode="video", clip_seconds=clip_seconds, video_model=pj.get("video_model"))
         if dialogue_mode:
             rec["audio_mode"] = "dialogue"
+        if any(shot.native for shot in shot_audio):
+            rec["native_dialogue_shots"] = [index for index, shot in enumerate(shot_audio) if shot.native]
         publish_episode(tmp_video, out_path, manifest, rec, pending_poster)
 
     print("[ep] %s | %s | shots=%d | %.2fs | %d frames | %.2f MB | audio=%s | open=%s/%s"

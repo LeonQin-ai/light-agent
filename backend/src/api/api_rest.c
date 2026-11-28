@@ -1540,6 +1540,26 @@ static int manju_audio_mode(const cJSON *object) {
     return -1;
 }
 
+static int manju_native_dialogue_valid(const cJSON *board, int native_route) {
+    const cJSON *shot;
+    cJSON_ArrayForEach(shot, cJSON_GetObjectItemCaseSensitive(board, "shots")) {
+        const cJSON *audio = cJSON_GetObjectItemCaseSensitive(shot, "dialogue_audio");
+        if (!audio) continue;
+        const char *source = cJSON_GetStringValue(audio), *kind = manju_field(shot, "kind");
+        const char *speaker = manju_field(shot, "speaker");
+        if (!source || strcmp(source, "native") || !kind || strcmp(kind, "dialogue") ||
+            !speaker || !native_route || manju_audio_mode(board) != 1) return 0;
+        int present = 0;
+        const cJSON *entry;
+        cJSON_ArrayForEach(entry, cJSON_GetObjectItemCaseSensitive(shot, "character_ids")) {
+            const char *id = cJSON_GetStringValue(entry);
+            if (id && !strcmp(id, speaker)) { present = 1; break; }
+        }
+        if (!present) return 0;
+    }
+    return 1;
+}
+
 static int manju_valid_sound(const cJSON *shot, const char *kind, int card) {
     const cJSON *ambience_field = cJSON_GetObjectItemCaseSensitive(shot, "ambience");
     const cJSON *effect_field = cJSON_GetObjectItemCaseSensitive(shot, "sound_effect");
@@ -2150,6 +2170,7 @@ static int h_manju_import(const http_request *req, http_response *resp, void *ud
     double seconds = jseconds ? cJSON_GetNumberValue(jseconds) : 4;
     route selected_video = {0};
     int valid_mixed = cJSON_IsObject(mixed);
+    int native_route = 0;
     if (valid_mixed) {
         static const char *keys[] = {"text", "first_frame", "reference"};
         for (int i = 0; valid_mixed && i < 3; i++) {
@@ -2157,6 +2178,7 @@ static int h_manju_import(const http_request *req, http_response *resp, void *ud
             valid_mixed = name && *name && strlen(name) < 128 &&
                 router_select_video(ctx->router, name, &selected_video) == 0 &&
                 (int)llm_video_input_kind(&selected_video) == i;
+            native_route |= llm_video_supports_native_dialogue(&selected_video);
             route_clear(&selected_video);
         }
     }
@@ -2171,6 +2193,7 @@ static int h_manju_import(const http_request *req, http_response *resp, void *ud
         return 0;
     }
     int input_kind = llm_video_input_kind(&selected_video);
+    native_route |= llm_video_supports_native_dialogue(&selected_video);
     route_clear(&selected_video);
     const cJSON *reference_input = cJSON_GetObjectItemCaseSensitive(root, "character_references");
     int reference_count = cJSON_GetArraySize(reference_input);
@@ -2313,6 +2336,10 @@ static int h_manju_import(const http_request *req, http_response *resp, void *ud
                     goto done;
                 }
                 mode = 1;
+            }
+            if (!manju_native_dialogue_valid(current, native_route)) {
+                problem = "同期对白只支持有角色入镜的对白分镜，请将 dialogue_audio 设为 native 并选择支持同期对白的 HappyHorse 视频路由";
+                goto done;
             }
             if (mode && manju_valid_imported_board(current) && !manju_apply_roster(current, roster)) {
                 failure = 500;

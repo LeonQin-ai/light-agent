@@ -465,6 +465,50 @@ def check_dialogue_import(base, provider, work):
     print("PASS: dialogue validates before rendering, mixes 3s/4s shots and skips provider jobs for authored cards")
 
 
+def check_native_dialogue(base, provider, work):
+    project = work / "native-dialogue"
+    episode = project / "manju" / "ep01"
+    episode.mkdir(parents=True)
+    assert request(base, "/v1/workspaces", {"path": str(project)})[0] == 200
+    hero = {"id": "ling", "name": "阿铃", "visual": "青色布衣和铜铃"}
+    line = {"kind": "dialogue", "speaker": "ling", "text": "我听见了。",
+            "dialogue_audio": "native", "character_ids": ["ling"], "scene": "石桥",
+            "background": "晨雾", "action": "举起铜铃", "image_prompt": "青衣人物朝向镜头"}
+    board = {"title": "同期对白测试", "badge": "Fixture", "audio_mode": "dialogue",
+             "characters": [hero], "shots": [line]}
+    endpoint = "/v1/manju/import"
+    payload = {"workspace": str(project), "video_route": "fixture-video", "storyboard": board}
+    with provider.lock:
+        before = len(provider.submissions)
+    for wrong in ({"dialogue_audio": "mix"}, {"dialogue_audio": False}, {"character_ids": []}):
+        invalid = {**board, "shots": [{**line, **wrong}]}
+        assert request(base, endpoint, {**payload, "storyboard": invalid})[0] == 400
+    assert request(base, endpoint, {"workspace": str(project), "storyboard": board})[0] == 400
+    assert request(base, endpoint, {**payload, "video_route": KLING})[0] == 400
+    assert not (episode / "shots.json").exists()
+
+    (episode / "audio").write_text("stop full flow before visual node", encoding="utf-8")
+    status, started = request(base, endpoint, payload)
+    assert status == 200, (status, started)
+    assert wait_task(base, started["id"])["status"] == "FAILED"
+    with provider.lock:
+        assert len(provider.submissions) == before
+    flow = {"workspace": str(project), "nodes": [{
+        "id": "visual", "agent": "manju-artist", "task": "Generate the dialogue shot",
+        "manju_video_episode": 1, "manju_clip_seconds": 4, "manju_video_route": "fixture-video",
+    }], "edges": []}
+    assert terminal(base, flow)["status"] == "DONE"
+    clip_dir = episode / "clips"
+    clips = json.loads((clip_dir / "clips.json").read_text(encoding="utf-8"))["clips"]
+    assert clips[1]["dialogue_audio"] == "native" and (clip_dir / clips[1]["file"]).read_bytes() == MP4
+    assert not any("dialogue_audio" in entry for entry in (clips[0], clips[-1]))
+    with provider.lock:
+        added = provider.submissions[before:]
+    assert len(added) == 1 and "只有角色「阿铃」说话" in added[0] and "我听见了。" in added[0]
+    assert "成片音轨" in added[0] and "每个字与可见嘴型同时发生" in added[0]
+    print("PASS: native dialogue validates video routes and speakers and retains the original clip")
+
+
 def check_director_pipeline(base, provider, work):
     model = {"name": "fixture-director", "provider": "openai", "model": "fixture-chat",
              "base_url": f"http://127.0.0.1:{provider.server_port}/v1", "api_key": "video-test"}
@@ -618,6 +662,7 @@ def main():
             check_episode_batch(base, provider, pathlib.Path(tmp))
             check_character_batch_import(base, pathlib.Path(tmp))
             check_dialogue_import(base, provider, pathlib.Path(tmp))
+            check_native_dialogue(base, provider, pathlib.Path(tmp))
             check_director_pipeline(base, provider, pathlib.Path(tmp))
         finally:
             process.terminate()

@@ -34,6 +34,7 @@ typedef struct clip {
     char error[224];
     int seconds;
     int ready;
+    int native_dialogue;
 } clip;
 
 typedef struct clip_run {
@@ -251,7 +252,7 @@ static int speaker_on_screen(const cJSON *shot, const char *speaker) {
     return 0;
 }
 
-static char *make_prompt(const cJSON *board, const cJSON *shot, const char *visual, int seconds) {
+static char *make_prompt(const cJSON *board, const cJSON *shot, const char *visual, int seconds, int native_dialogue) {
     const char *title = field(board, "title");
     const char *direction = field(board, "art_direction");
     const char *action = field(shot, "video_prompt");
@@ -262,8 +263,9 @@ static char *make_prompt(const cJSON *board, const cJSON *shot, const char *visu
     int dialogue = kind && !strcmp(kind, "dialogue") && mode && !strcmp(mode, "dialogue");
     strbuf prompt;
     strbuf_init(&prompt);
-    strbuf_appendf(&prompt, "生成%d秒、9:16竖版的精绘二维中文漫剧视频。保持统一的角色和画风。"
-                   "单一连续镜头，动作自然，画面不含字幕、可读文字、对白气泡或标志。", seconds);
+    strbuf_appendf(&prompt, "生成%d秒、9:16竖版的%s。保持统一的角色和画风。"
+                   "单一连续镜头，动作自然，画面不含字幕、可读文字、对白气泡或标志。", seconds,
+                   native_dialogue ? "有声视频，按分镜指定的画风拍摄" : "精绘二维中文漫剧视频");
     if (direction && *direction) strbuf_appendf(&prompt, "\n画风：%s", direction);
     strbuf_appendf(&prompt, "\n场景及角色外观：%s", visual && *visual ? visual : scene && *scene ? scene : title);
     if (action && *action) strbuf_appendf(&prompt, "\n镜头动作：%s", action);
@@ -279,8 +281,14 @@ static char *make_prompt(const cJSON *board, const cJSON *shot, const char *visu
         if (speaker_on_screen(shot, speaker)) {
             const char *name = field(cast_member(board, speaker), "name");
             const char *delivery = field(shot, "delivery");
-            strbuf_appendf(&prompt, "\n画面中只有角色 %s 开口说话，嘴部清晰可见；其他人用自然动作和表情回应。"
-                                    "口型参考这句台词，不在画面中绘制台词：%s", name ? name : speaker, text);
+            if (native_dialogue)
+                strbuf_appendf(&prompt, "\n现场同期对白：画面中只有角色「%s」说话。使用普通话逐字说出「%s」，完整说完一次。"
+                               "在成片音轨中生成清楚可辨的台词，保证每个字与可见嘴型同时发生。"
+                               "说话期间嘴部始终清晰可见，其余人闭口。禁止旁白、额外台词及覆盖人声的音乐。",
+                               name ? name : speaker, text);
+            else
+                strbuf_appendf(&prompt, "\n画面中只有角色 %s 开口说话，嘴部清晰可见；其他人用自然动作和表情回应。"
+                               "口型参考这句台词，不在画面中绘制台词：%s", name ? name : speaker, text);
             if (delivery && *delivery) strbuf_appendf(&prompt, "\n说话语气：%s", delivery);
         } else {
             strbuf_append(&prompt, "\n对白来自画外；画面里的角色保持倾听，用视线和动作回应，不做说话口型。");
@@ -539,11 +547,21 @@ static int video_episode(router *routes, const char *route_name, const char *con
         cJSON *shot = i && !last ? cJSON_GetArrayItem(shots, i - 1) : NULL;
         const char *kind = !i ? "title" : last ? "end" : field(shot, "kind");
         const char *text = field(shot, "text");
+        const cJSON *audio = cJSON_GetObjectItemCaseSensitive(shot, "dialogue_audio");
         int spoken = kind && (!strcmp(kind, "narration") || !strcmp(kind, "dialogue") || !strcmp(kind, "sys"));
         int card = dialogue && kind && !strcmp(kind, "card");
         if (!kind || (shot && !card && strcmp(kind, "action") && (!spoken || !text || !*text))) {
             error = "分镜类型或台词无效";
             goto done;
+        }
+        if (audio) {
+            const char *source = cJSON_GetStringValue(audio), *speaker = field(shot, "speaker");
+            if (!source || strcmp(source, "native") || !dialogue || strcmp(kind, "dialogue") ||
+                !speaker_on_screen(shot, speaker) || !cast_member(board, speaker)) {
+                strbuf_appendf(&report, "镜头 %d 的同期对白需要入镜的说话角色和 dialogue_audio=native。", i);
+                goto done;
+            }
+            run.clips[i].native_dialogue = 1;
         }
         run.clips[i].kind = kind;
         run.clips[i].seconds = seconds;
@@ -561,7 +579,7 @@ static int video_episode(router *routes, const char *route_name, const char *con
                                    !i ? "title_image_prompt" : last ? "end_image_prompt" : "image_prompt");
         /* Reuse the nearest clip for hidden or unspecified cards. */
         if (!shot && (!show_cards || !visual || !*visual || (!names && preferred != LLM_VIDEO_TEXT))) continue;
-        run.clips[i].prompt = make_prompt(board, shot, visual, run.clips[i].seconds);
+        run.clips[i].prompt = make_prompt(board, shot, visual, run.clips[i].seconds, run.clips[i].native_dialogue);
         if (!run.clips[i].prompt) goto done;
         int mode = preferred;
         if (names && shot) {
@@ -574,6 +592,11 @@ static int video_episode(router *routes, const char *route_name, const char *con
             if (mode >= 0 && !field(shot, "first_frame") &&
                 !cJSON_GetObjectItemCaseSensitive(shot, "reference_images") &&
                 shot_has_uploaded_references(board, shot, references)) mode = LLM_VIDEO_REFERENCE;
+        }
+        if (run.clips[i].native_dialogue && mode >= 0 && run.models[mode].model &&
+            !llm_video_supports_native_dialogue(&run.models[mode])) {
+            strbuf_appendf(&report, "镜头 %d 选中的视频路由不支持同期对白，请选择 HappyHorse。", i);
+            goto done;
         }
         if (mode < 0 || !run.models[mode].model ||
             clip_media(&run.clips[i], mode, shot, assets, references, root, episode_dir, board, visual) != 0) {
@@ -647,6 +670,7 @@ static int video_episode(router *routes, const char *route_name, const char *con
             !cJSON_AddStringToObject(item, "kind", run.clips[i].kind) ||
             (model && !cJSON_AddStringToObject(item, "model", model->model)) ||
             (dialogue && !cJSON_AddNumberToObject(item, "duration_seconds", run.clips[i].seconds)) ||
+            (run.clips[i].native_dialogue && !cJSON_AddStringToObject(item, "dialogue_audio", "native")) ||
             !cJSON_AddItemToArray(entries, item)) {
             cJSON_Delete(item);
             goto done;

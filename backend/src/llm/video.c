@@ -40,6 +40,13 @@ llm_video_input llm_video_input_kind(const route *rt) {
     return LLM_VIDEO_TEXT;
 }
 
+int llm_video_supports_native_dialogue(const route *rt) {
+    const char *model = rt ? rt->model : NULL;
+    return model && (!strcmp(model, "happyhorse-1.1-t2v") ||
+                     !strcmp(model, "happyhorse-1.1-i2v") ||
+                     !strcmp(model, "happyhorse-1.1-r2v"));
+}
+
 static int suffix(const char *value, const char *end) {
     size_t n = strlen(value), k = strlen(end);
     return n > k && !strcmp(value + n - k, end);

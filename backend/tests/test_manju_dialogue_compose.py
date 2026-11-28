@@ -201,6 +201,48 @@ def check_cards(pipeline, root):
         raise AssertionError("Compose accepted mismatched shot duration")
 
 
+def check_native_dialogue(pipeline, root):
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    clips, audio = root / "clips", root / "audio"
+    clips.mkdir(parents=True)
+    shots, video = root / "shots.json", root / "native.mp4"
+    pipeline.save_json(shots, {
+        "title": "Native dialogue", "badge": "Fixture", "audio_mode": "dialogue",
+        "shots": [dict(kind="dialogue", speaker="hero", text="Ready?", dialogue_audio="native")],
+    })
+    manifest = make_clips(ffmpeg, clips, 4, kinds=("dialogue",))
+    manifest["clips"][1].update(file="timed.mp4", dialogue_audio="native")
+    pipeline.save_json(clips / "clips.json", manifest)
+    timed = clips / "timed.mp4"
+    subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", str(clips / "shot-01.mp4"), "-itsoffset", "1.25", "-f", "lavfi", "-i",
+                    "sine=frequency=493:sample_rate=44100:duration=1", "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "aac", str(timed)], check=True)
+    with patch.object(pipeline, "voice_of") as synth:
+        pipeline.cmd_tts(Namespace(shots=shots, out=audio, ep=1, clip_seconds=4))
+        synth.assert_not_called()
+    compose = Namespace(shots=shots, clips=clips, panels=None, audio=audio, out=video, ep=1, manifest=None)
+    pipeline.cmd_compose(compose)
+    assert pipeline.load_json(root / "manifest.json")[0]["native_dialogue_shots"] == [1]
+    pcm = subprocess.check_output([ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(video),
+                                   "-vn", "-f", "f32le", "-"])
+    samples = np.frombuffer(pcm, dtype="<f4")
+    sr = pipeline.SR
+    assert np.max(np.abs(samples[:sr])) < 0.001
+    assert np.max(np.abs(samples[3 * sr // 2:2 * sr])) > 0.05
+    assert np.max(np.abs(samples[5 * sr // 2:])) < 0.001
+    prior_video = video.read_bytes()
+    manifest["clips"][1]["file"] = "shot-01.mp4"
+    pipeline.save_json(clips / "clips.json", manifest)
+    try:
+        pipeline.cmd_compose(compose)
+    except ValueError as error:
+        assert "原声缺失" in str(error)
+    else:
+        raise AssertionError("Compose accepted a native dialogue clip with no audio track")
+    assert video.read_bytes() == prior_video
+
+
 def main():
     source = Path(__file__).resolve().parents[1] / "tools" / "manju" / "manju_pipeline.py"
     spec = importlib.util.spec_from_file_location("manju_pipeline", source)
@@ -211,7 +253,8 @@ def main():
         root = Path(folder)
         run(pipeline, root)
         check_cards(pipeline, root / "mixed-timeline")
-    print("PASS: dialogue/bridge mix, silence, title cards, fixed/mixed 3s/4s A/V and manifest validation")
+        check_native_dialogue(pipeline, root / "native-dialogue")
+    print("PASS: dialogue mix, silence, cards, fixed/mixed 3s/4s A/V, and delayed native audio")
 
 
 if __name__ == "__main__":
