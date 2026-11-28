@@ -28,6 +28,12 @@ The core is written in C11 and embeds its web console. Prebuilt packages do not 
 
 These demos were produced with the light-agent comic workflow and include Chinese audio and subtitles.
 
+#### Tidal Beacon · Three characters, one scene
+
+When fog blocks the channel, a navigator, an engineer, and a keeper relight the beacon to guide a fishing boat home. All four shots use HappyHorse R2V with the same three reference portraits. Each character has a different voice. [Download MP4 · 16 seconds](docs/demo/tidal-beacon-motion.mp4) · [Storyboard, profiles, and reference portraits](docs/demo/tidal-beacon-project.zip)
+
+https://github.com/user-attachments/assets/c0e9fb7d-0b85-4fae-804b-07d754cbb60a
+
 #### The Bell Beyond the Mountain · Dragon-Slayer · Continuity cut
 
 A-Ling fears thunder and retreats from his first encounter with the dragon. After spotting a gap in its scales, he uses the mountain wind and his grandmother's cracked bell to turn the dragon's fire. His mother's voice at the bridge brings the story back to its opening.

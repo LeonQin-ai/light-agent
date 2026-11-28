@@ -28,6 +28,12 @@
 
 以下作品由 light-agent 漫剧流程生成，带有中文配音和字幕。
 
+#### 《潮汐灯站》· 三人同框
+
+浓雾封住航道，领航员岑澈、工程师明筝和守灯人白砚点亮灯塔，引渔船返航。四个动态镜头均由 HappyHorse R2V 生成，共用同一套三人参考图。三位角色使用各自的音色。[下载 MP4 · 16 秒](docs/demo/tidal-beacon-motion.mp4) · [分镜、角色档案和参考图](docs/demo/tidal-beacon-project.zip)
+
+https://github.com/user-attachments/assets/c0e9fb7d-0b85-4fae-804b-07d754cbb60a
+
 #### 《铜铃过山》· 少年屠龙 · 连贯修正版
 
 怕雷的阿铃第一次上山败退。看见龙的缺鳞后，他借山风和铜铃引动龙火。片尾回到石桥，母亲的声音回应了开场。
