@@ -22,76 +22,6 @@
 
 核心采用 C11，应用内嵌 Web 控制台。预编译版本无需先搭建 Node.js 或 Python 应用环境；浏览器自动化、Python 技能等扩展则需要各自的运行环境。
 
-## 桌面端演示
-
-### 1. 漫剧作品展示
-
-以下作品由 light-agent 漫剧流程生成，带有中文配音和字幕。
-
-#### 《潮汐灯站》· 三人同框
-
-浓雾封住航道，领航员岑澈、工程师明筝和守灯人白砚点亮灯塔，引渔船返航。四个动态镜头均由 HappyHorse R2V 生成，共用同一套三人参考图。三位角色使用各自的音色。[下载 MP4 · 16 秒](docs/demo/tidal-beacon-motion.mp4) · [分镜、角色档案和参考图](docs/demo/tidal-beacon-project.zip)
-
-https://github.com/user-attachments/assets/c0e9fb7d-0b85-4fae-804b-07d754cbb60a
-
-#### 《铜铃过山》· 少年屠龙 · 连贯修正版
-
-怕雷的阿铃第一次上山败退。看见龙的缺鳞后，他借山风和铜铃引动龙火。片尾回到石桥，母亲的声音回应了开场。
-
-按修正版分镜制作，每镜 4 秒。39 个动态镜头中，29 段沿用原始 HappyHorse 视频，10 段用 Qwen 首帧和 HappyHorse 补拍。阿铃先开口，母亲在画外回应。全片有 19 句对白和两张本地生成的片尾字幕卡。 [下载 720p MP4 · 2:44](https://github.com/LeonQin-ai/light-agent/raw/refs/heads/main/docs/demo/copper-bell-crossing.mp4) · [连贯修正版分镜](docs/demo/copper-bell-continuity-storyboard.json)
-
-https://github.com/user-attachments/assets/e9a5582a-8e31-45a2-bcf2-90a7ad7e91be
-
-#### 《拾光守灯人》
-
-守灯人阿澄点亮海崖灯塔。三个镜头分别使用文生视频、首帧生视频和参考生视频。[下载 MP4 · 20.4 秒](https://github.com/LeonQin-ai/light-agent/raw/refs/heads/main/docs/demo/happyhorse-promo.mp4)
-
-https://github.com/user-attachments/assets/5600a05c-49d3-4cf0-95be-8f0e179a9b14
-
-#### 《星光温室》
-
-园艺机器人芽芽种下一颗发光的种子。屋顶空镜由文生视频生成，播种和发芽两镜共用一套角色三视图。[下载 MP4 · 20.6 秒](https://github.com/LeonQin-ai/light-agent/raw/refs/heads/main/docs/demo/starlight-greenhouse.mp4)
-
-https://github.com/user-attachments/assets/8a635a60-4224-406e-9ab2-674dcd1a0ed4
-
-### 2. 桌面对话与执行进度
-
-![Windows 桌面端实录：DeepSeek 对话、执行进度、Flow 和模型管理](docs/demo/desktop-preview.gif)
-
-动画来自 Windows 桌面端实录。全片展示 DeepSeek 真实对话、Token 统计、任务进度、Flow、定时任务、模型测试，以及 MCP、Skills、插件、策略、会话凭据、IM、记忆、快照、监控、集群和指标的配置入口。[完整功能演示 · 57 秒](docs/demo/feature-tour.mp4)
-
-### 3. 工作区与历史会话
-
-![展开工作区并切换历史会话](docs/demo/workspace.gif)
-
-### 4. 模型路由与能力标签
-
-![查看文生视频、首帧生视频和参考生视频路由](docs/demo/model-routes.gif)
-
-### 5. 主题与背景
-
-![从深色切换为海洋主题](docs/demo/appearance.gif)
-
-### 6. 漫剧制作与断点恢复
-
-**从导入分镜到剪辑合成**
-
-![桌面端选择三种模型、提交三镜分镜并核对导出结果](docs/demo/manju-workshop-preview.gif)
-
-[首次制作全程录像 · 7 分 06 秒](docs/demo/manju-desktop.mp4)
-
-**锁定主角首帧并恢复下载**
-
-![沿用首帧补跑第二镜，视频下载中断后继续原任务并完成合成](docs/demo/manju-continuity-preview.gif)
-
-[主角衔接补跑全程录像 · 5 分 57 秒](docs/demo/manju-continuity.mp4)
-
-**一次导入三个人物**
-
-实录展示多选两份 JSON、重新打开后核对档案和音色，以及按角色 ID 添加三张参考图。[下载演示 · 19 秒](docs/demo/manju-cast-import.mp4) · [三人档案示例 JSON](docs/demo/tidal-beacon-cast.json)
-
-https://github.com/user-attachments/assets/49945f05-7dfe-434c-8591-669aecdd2482
-
 ## 你可以用它做什么？
 
 | 场景 | 工作方式 |
@@ -187,36 +117,6 @@ CLI 部署可以显式指定执行目录和状态存储位置：
 
 截图使用本地演示配置与 mock 执行，不作为真实模型任务能力的证明。
 
-## 用 HappyHorse 1.1 制作漫剧
-
-桌面端「漫剧工房」用同一个 Flow 管理分镜、画面、配音和剪辑。「按镜头选视频模型」可以在同一集里按输入素材选择三种路由。
-
-| 模型 | 输入 | 适合的镜头 |
-|---|---|---|
-| `happyhorse-1.1-t2v` | 文本提示词 | 场景空镜、远景和无需固定角色的特效 |
-| `happyhorse-1.1-i2v` | 1 张首帧图与提示词 | 控制开场构图，或用提供的衔接画面作为起点 |
-| `happyhorse-1.1-r2v` | 1～9 张参考图与提示词 | 跨镜头复用人物、服装和道具的参考素材 |
-
-文生图路由可生成分镜首帧和角色正面、侧面、背面设定图。参考素材有助于保留角色外观，成片可逐镜核对人物一致性。[阿里云 Token Plan 视频接入](https://help.aliyun.com/en/model-studio/token-plan-video-generation) · [首帧生成 API](https://help.aliyun.com/en/model-studio/happyhorse-image-to-video-api-reference) · [参考生成 API](https://help.aliyun.com/en/model-studio/happyhorse-reference-to-video-api-reference)
-
-1. 在 **更多 → Models** 分别添加三个 **HappyHorse（百炼 Token Plan）** 预设。需要生成首帧及角色参考图时，添加 `qwen-image-3.0-pro` 等文生图路由。点击各路由条目的 **Test** 检查配置。
-2. 打开 **多 Agent & Flow → 漫剧工房**。导入 `.txt` 或 `.md` 章节、导入分镜 `.json`，或点击 **加载三镜宣传样片**。内置《拾光守灯人》用 T2V 展示灯塔空镜，后两镜分别用 I2V 和 R2V 演出同一位原创守灯人阿澄。
-3. 如果已有角色设定图，打开 **导入参考人物图**，输入剧本里的角色名并添加 PNG、JPEG 或 WebP。选择 **按镜头选视频模型**，参考生视频镜头会按角色使用对应图片，同框镜头可以带上多位角色的参考图。
-4. 一次导入多集时，可选择多个章节文件、带 `第…集` 或 `第…章` 标题的 `.txt` 或 `.md` 文件，或多个分镜 `.json` 文件（也可使用单个 JSON 数组）。在 **制作范围** 选择 **全部章节** 或 **指定范围**，再点击 **导入并组队制作**。同批各集复用角色参考图，自动生成分镜时会承接上一集结尾。
-5. 从 **查看制作进度** 跟踪各集，完成后在工作区打开 `manju/epNN/videos/epNN-motion.mp4`。继续任务时会复用已保存的片段。配音与合成需要本机 Python 和漫剧依赖。自定义分镜的 `video_mode` 支持 `text`、`first_frame` 和 `reference`，每段可选 3 秒或 4 秒。
-
-「文生视频」模式还可以选择百炼可灵或火山方舟 Seedance，以单路由制作整集。
-
-漫剧工房导入小说时默认使用 **角色对白**。分镜把对白、人物动作和场景背景分别交给配音、画面和剪辑阶段。无对白的镜头可以使用风雨、火声、脚步或铜铃等环境声和音效。使用独立配音时，视频制作会先核对录音能否放入对应的 3 或 4 秒镜头。原有分镜默认沿用其配音模式。
-
-需要同期对白时，可在说话人入镜的对白分镜中设置 `dialogue_audio` 为 `native`，并使用 HappyHorse 1.1 视频路由。合成会保留模型随画面生成的原声。台词同样由视频模型生成，成片发布前需要逐句核对。
-
-对白小说依次经过陈默梳理因果、老周拆分镜、墨青定美术、阿聆设计声音，再由总控铜铃合成九段式导演提示词。作品的 `shots.json` 保存导演稿与分镜，制作进度可查看当前工序。已编写的分镜可直接导入，片中字幕卡由剪辑本地生成。 [五个角色的可复制提示词及调用示例](backend/docs/manju-director-agents.md)
-
-在 **角色档案 → 批量导入角色** 中可多选 UTF-8 JSON，一次把多个人物的外观、版本和音色保存到当前工作区。导入表单提供示例 JSON。同 ID 默认整批不写入，勾选 **更新同 ID 角色** 才会更新已有档案。后续各集可复用档案和音色，制作时可在 **参考人物图** 中按角色 ID 添加参考图。
-
-《拾光守灯人》在 Windows 桌面端用三个已配置的 HappyHorse 模型完成首次制作，用时 4 分 45 秒。样片采用预写分镜和 `qwen-image-3.0-pro` 生成的 R2V 角色参考图。第二镜锁定首帧后只新增了 1 次视频生成请求，下载中断时沿用原任务 ID 恢复。成片分辨率为 720 × 1280。[成片与实录](#桌面端演示)
-
 ## 架构与设计
 
 ```mermaid
@@ -311,3 +211,103 @@ Windows 可用 `bash build.sh test` 构建单元测试，再执行 `./build/ligh
 ## 许可证
 
 采用 **[Apache License 2.0](LICENSE)**。归属与保留声明见 [NOTICE](NOTICE)，第三方组件保留各自许可证。早期 MIT 版本仍按原许可证提供。
+
+## 桌面端演示
+
+### 1. 桌面对话与执行进度
+
+![Windows 桌面端实录：DeepSeek 对话、执行进度、Flow 和模型管理](docs/demo/desktop-preview.gif)
+
+动画来自 Windows 桌面端实录。全片展示 DeepSeek 真实对话、Token 统计、任务进度、Flow、定时任务、模型测试，以及 MCP、Skills、插件、策略、会话凭据、IM、记忆、快照、监控、集群和指标的配置入口。[完整功能演示 · 57 秒](docs/demo/feature-tour.mp4)
+
+### 2. 工作区与历史会话
+
+![展开工作区并切换历史会话](docs/demo/workspace.gif)
+
+### 3. 模型路由与能力标签
+
+![查看文生视频、首帧生视频和参考生视频路由](docs/demo/model-routes.gif)
+
+### 4. 主题与背景
+
+![从深色切换为海洋主题](docs/demo/appearance.gif)
+
+## 用 HappyHorse 1.1 制作漫剧
+
+桌面端「漫剧工房」用同一个 Flow 管理分镜、画面、配音和剪辑。「按镜头选视频模型」可以在同一集里按输入素材选择三种路由。
+
+| 模型 | 输入 | 适合的镜头 |
+|---|---|---|
+| `happyhorse-1.1-t2v` | 文本提示词 | 场景空镜、远景和无需固定角色的特效 |
+| `happyhorse-1.1-i2v` | 1 张首帧图与提示词 | 控制开场构图，或用提供的衔接画面作为起点 |
+| `happyhorse-1.1-r2v` | 1～9 张参考图与提示词 | 跨镜头复用人物、服装和道具的参考素材 |
+
+文生图路由可生成分镜首帧和角色正面、侧面、背面设定图。参考素材有助于保留角色外观，成片可逐镜核对人物一致性。[阿里云 Token Plan 视频接入](https://help.aliyun.com/en/model-studio/token-plan-video-generation) · [首帧生成 API](https://help.aliyun.com/en/model-studio/happyhorse-image-to-video-api-reference) · [参考生成 API](https://help.aliyun.com/en/model-studio/happyhorse-reference-to-video-api-reference)
+
+1. 在 **更多 → Models** 分别添加三个 **HappyHorse（百炼 Token Plan）** 预设。需要生成首帧及角色参考图时，添加 `qwen-image-3.0-pro` 等文生图路由。点击各路由条目的 **Test** 检查配置。
+2. 打开 **多 Agent & Flow → 漫剧工房**。导入 `.txt` 或 `.md` 章节、导入分镜 `.json`，或点击 **加载三镜宣传样片**。内置《拾光守灯人》用 T2V 展示灯塔空镜，后两镜分别用 I2V 和 R2V 演出同一位原创守灯人阿澄。
+3. 如果已有角色设定图，打开 **导入参考人物图**，输入剧本里的角色名并添加 PNG、JPEG 或 WebP。选择 **按镜头选视频模型**，参考生视频镜头会按角色使用对应图片，同框镜头可以带上多位角色的参考图。
+4. 一次导入多集时，可选择多个章节文件、带 `第…集` 或 `第…章` 标题的 `.txt` 或 `.md` 文件，或多个分镜 `.json` 文件（也可使用单个 JSON 数组）。在 **制作范围** 选择 **全部章节** 或 **指定范围**，再点击 **导入并组队制作**。同批各集复用角色参考图，自动生成分镜时会承接上一集结尾。
+5. 从 **查看制作进度** 跟踪各集，完成后在工作区打开 `manju/epNN/videos/epNN-motion.mp4`。继续任务时会复用已保存的片段。配音与合成需要本机 Python 和漫剧依赖。自定义分镜的 `video_mode` 支持 `text`、`first_frame` 和 `reference`，每段可选 3 秒或 4 秒。
+
+「文生视频」模式还可以选择百炼可灵或火山方舟 Seedance，以单路由制作整集。
+
+漫剧工房导入小说时默认使用 **角色对白**。分镜把对白、人物动作和场景背景分别交给配音、画面和剪辑阶段。无对白的镜头可以使用风雨、火声、脚步或铜铃等环境声和音效。使用独立配音时，视频制作会先核对录音能否放入对应的 3 或 4 秒镜头。原有分镜默认沿用其配音模式。
+
+需要同期对白时，可在说话人入镜的对白分镜中设置 `dialogue_audio` 为 `native`，并使用 HappyHorse 1.1 视频路由。合成会保留模型随画面生成的原声。台词同样由视频模型生成，成片发布前需要逐句核对。
+
+对白小说依次经过陈默梳理因果、老周拆分镜、墨青定美术、阿聆设计声音，再由总控铜铃合成九段式导演提示词。作品的 `shots.json` 保存导演稿与分镜，制作进度可查看当前工序。已编写的分镜可直接导入，片中字幕卡由剪辑本地生成。 [五个角色的可复制提示词及调用示例](backend/docs/manju-director-agents.md)
+
+在 **角色档案 → 批量导入角色** 中可多选 UTF-8 JSON，一次把多个人物的外观、版本和音色保存到当前工作区。导入表单提供示例 JSON。同 ID 默认整批不写入，勾选 **更新同 ID 角色** 才会更新已有档案。后续各集可复用档案和音色，制作时可在 **参考人物图** 中按角色 ID 添加参考图。
+
+《拾光守灯人》在 Windows 桌面端用三个已配置的 HappyHorse 模型完成首次制作，用时 4 分 45 秒。样片采用预写分镜和 `qwen-image-3.0-pro` 生成的 R2V 角色参考图。第二镜锁定首帧后只新增了 1 次视频生成请求，下载中断时沿用原任务 ID 恢复。成片分辨率为 720 × 1280。[成片与实录](#漫剧制作与断点恢复)
+
+### 漫剧制作与断点恢复
+
+**从导入分镜到剪辑合成**
+
+![桌面端选择三种模型、提交三镜分镜并核对导出结果](docs/demo/manju-workshop-preview.gif)
+
+[首次制作全程录像 · 7 分 06 秒](docs/demo/manju-desktop.mp4)
+
+**锁定主角首帧并恢复下载**
+
+![沿用首帧补跑第二镜，视频下载中断后继续原任务并完成合成](docs/demo/manju-continuity-preview.gif)
+
+[主角衔接补跑全程录像 · 5 分 57 秒](docs/demo/manju-continuity.mp4)
+
+**一次导入三个人物**
+
+实录展示多选两份 JSON、重新打开后核对档案和音色，以及按角色 ID 添加三张参考图。[下载演示 · 19 秒](docs/demo/manju-cast-import.mp4) · [三人档案示例 JSON](docs/demo/tidal-beacon-cast.json)
+
+https://github.com/user-attachments/assets/49945f05-7dfe-434c-8591-669aecdd2482
+
+### 漫剧作品展示
+
+以下作品由 light-agent 漫剧流程生成，带有中文配音和字幕。
+
+#### 《潮汐灯站》· 三人同框
+
+浓雾封住航道，领航员岑澈、工程师明筝和守灯人白砚点亮灯塔，引渔船返航。四个动态镜头均由 HappyHorse R2V 生成，共用同一套三人参考图。三位角色使用各自的音色。[下载 MP4 · 16 秒](docs/demo/tidal-beacon-motion.mp4) · [分镜、角色档案和参考图](docs/demo/tidal-beacon-project.zip)
+
+https://github.com/user-attachments/assets/c0e9fb7d-0b85-4fae-804b-07d754cbb60a
+
+#### 《铜铃过山》· 少年屠龙 · 连贯修正版
+
+怕雷的阿铃第一次上山败退。看见龙的缺鳞后，他借山风和铜铃引动龙火。片尾回到石桥，母亲的声音回应了开场。
+
+按修正版分镜制作，每镜 4 秒。39 个动态镜头中，29 段沿用原始 HappyHorse 视频，10 段用 Qwen 首帧和 HappyHorse 补拍。阿铃先开口，母亲在画外回应。全片有 19 句对白和两张本地生成的片尾字幕卡。 [下载 720p MP4 · 2:44](https://github.com/LeonQin-ai/light-agent/raw/refs/heads/main/docs/demo/copper-bell-crossing.mp4) · [连贯修正版分镜](docs/demo/copper-bell-continuity-storyboard.json)
+
+https://github.com/user-attachments/assets/e9a5582a-8e31-45a2-bcf2-90a7ad7e91be
+
+#### 《拾光守灯人》
+
+守灯人阿澄点亮海崖灯塔。三个镜头分别使用文生视频、首帧生视频和参考生视频。[下载 MP4 · 20.4 秒](https://github.com/LeonQin-ai/light-agent/raw/refs/heads/main/docs/demo/happyhorse-promo.mp4)
+
+https://github.com/user-attachments/assets/5600a05c-49d3-4cf0-95be-8f0e179a9b14
+
+#### 《星光温室》
+
+园艺机器人芽芽种下一颗发光的种子。屋顶空镜由文生视频生成，播种和发芽两镜共用一套角色三视图。[下载 MP4 · 20.6 秒](https://github.com/LeonQin-ai/light-agent/raw/refs/heads/main/docs/demo/starlight-greenhouse.mp4)
+
+https://github.com/user-attachments/assets/8a635a60-4224-406e-9ab2-674dcd1a0ed4
