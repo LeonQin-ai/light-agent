@@ -3741,6 +3741,8 @@ static int h_act(state_machine *sm, void *ud, const char *input, char **out) {
     tctx.should_abort = tool_abort_requested;
     tctx.abort_ud = r;
     tctx.metrics = r->metrics;
+    tctx.trace = r->trace;
+    tctx.trace_task_id = r->run_task ? r->run_task->id : r->trace_task_id;
     tctx.skills = r->skills;
     tctx.mcp = r->mcp;
 

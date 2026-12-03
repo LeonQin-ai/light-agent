@@ -15,6 +15,12 @@ char *fs_absolute_path(const char *path);
  * NUL-terminated buffer, or NULL on open/seek/read error. */
 char *fs_read_file_slice(const char *path, uint64_t offset, size_t max_bytes,
                          size_t *read_bytes, int *has_more);
+/* An opt-in policy is consulted only after transient I/O failure on an
+ * already-open regular file. One approved retry reuses that same descriptor. */
+typedef int (*fs_read_retry_check)(void *context);
+char *fs_read_file_slice_retry(const char *path, uint64_t offset, size_t max_bytes,
+                               size_t *read_bytes, int *has_more,
+                               fs_read_retry_check check, void *context);
 
 /* Write bytes to a file (creates/truncates). 0 on success, -1 on error. */
 int fs_write_file(const char *path, const void *data, size_t len);

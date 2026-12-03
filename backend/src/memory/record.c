@@ -364,24 +364,10 @@ static int mem_records_put_impl(mem_records *rs, const mem_record *r) {
     if (!rs || !r || !r->id[0] || !r->content)
         return -1;
 
-    /* replace-in-place keeps insertion order stable */
-    for (size_t i = 0; i < rs->count; i++) {
-        if (strcmp(rs->items[i]->id, r->id) == 0) {
-            mem_record *nr = (mem_record *)calloc(1, sizeof(mem_record));
-            if (!nr)
-                return -1;
-            *nr = *r;
-            nr->content = xstrdup(r->content);
-            if (!nr->content) {
-                free(nr);
-                return -1;
-            }
-            mem_record_free(rs->items[i]);
-            rs->items[i] = nr;
-            goto persist;
-        }
-    }
-    if (rs->count == rs->cap) {
+    size_t slot = 0;
+    while (slot < rs->count && strcmp(rs->items[slot]->id, r->id) != 0)
+        slot++;
+    if (slot == rs->count && rs->count == rs->cap) {
         size_t ncap = rs->cap ? rs->cap * 2 : 16;
         mem_record **ni = (mem_record **)realloc(rs->items, ncap * sizeof(mem_record *));
         if (!ni)
@@ -389,27 +375,35 @@ static int mem_records_put_impl(mem_records *rs, const mem_record *r) {
         rs->items = ni;
         rs->cap = ncap;
     }
-    {
-        mem_record *nr = (mem_record *)calloc(1, sizeof(mem_record));
-        if (!nr)
-            return -1;
-        *nr = *r;
-        nr->content = xstrdup(r->content);
-        if (!nr->content) {
-            free(nr);
-            return -1;
-        }
-        rs->items[rs->count++] = nr;
-    }
-persist:;
-    char *md = mem_record_to_md(r);
-    if (!md)
+    mem_record *nr = malloc(sizeof(*nr));
+    if (!nr)
         return -1;
-    char p[1024];
-    records_path(rs, p, sizeof p, r->id);
-    int rc = fs_write_file(p, md, strlen(md));
+    *nr = *r;
+    nr->content = xstrdup(r->content);
+    char *md = nr->content ? mem_record_to_md(nr) : NULL;
+    if (!md) {
+        mem_record_free(nr);
+        return -1;
+    }
+    char path[1024], tmp[1032];
+    records_path(rs, path, sizeof path, nr->id);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    int rc = fs_write_file(tmp, md, strlen(md));
+    if (rc == 0)
+        rc = fs_replace_file(tmp, path);
     free(md);
-    return rc == 0 ? 0 : -1;
+    if (rc != 0) {
+        fs_remove(tmp);
+        mem_record_free(nr);
+        return -1;
+    }
+    /* Publish only after the canonical file is in place. */
+    if (slot == rs->count)
+        rs->count++;
+    else
+        mem_record_free(rs->items[slot]);
+    rs->items[slot] = nr;
+    return 0;
 }
 
 const mem_record *mem_records_at(mem_records *rs, int i) {

@@ -6,6 +6,7 @@
 #include "infra/util.h"
 #include "infra/logging.h"
 #include "os/os_thread.h"
+#include "os/os_time.h"
 #include "cJSON.h"
 
 #include <stdio.h>
@@ -119,6 +120,162 @@ int memory_runtime_learn(memory_runtime *rt, const char *scope,
     mutex_unlock(&rt->lock);
     mem_candidate_free(&c);
     return decision == MEM_GATE_REJECT ? 0 : 1;
+}
+
+static int evolver_identifier(const char *text) {
+    static const char alnum[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    static const char allowed[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+    if (!text || !*text || !strchr(alnum, *text))
+        return 0;
+    size_t len = strspn(text, allowed);
+    return len <= 96 && text[len] == '\0';
+}
+
+static int evolver_run_id(const char *text) {
+    if (!text || text[0] < '1' || text[0] > '9')
+        return 0;
+    size_t len = strspn(text, "0123456789");
+    return text[len] == '\0' &&
+           (len < 19 || (len == 19 && strcmp(text, "9223372036854775807") <= 0));
+}
+
+static int trace_order(const void *left, const void *right) {
+    return strcmp(*(const char *const *)left, *(const char *const *)right);
+}
+
+static int bounded_count(const cJSON *item, int min, int max) {
+    return cJSON_IsNumber(item) && item->valuedouble == item->valueint &&
+           item->valueint >= min && item->valueint <= max;
+}
+
+static char *evolver_metadata(const char *source, const char *run_id, const char *category,
+                              const char *const *trace_ids, int trace_count, int observed, int recovered) {
+    cJSON *root = cJSON_CreateObject();
+    char *json = NULL;
+    if (!root)
+        return NULL;
+    if (!cJSON_AddStringToObject(root, "source", source) || !cJSON_AddStringToObject(root, "run_id", run_id) ||
+        !cJSON_AddStringToObject(root, "category", category))
+        goto done;
+    cJSON *traces = cJSON_AddArrayToObject(root, "source_traces");
+    if (!traces)
+        goto done;
+    for (int i = 0; i < trace_count; i++) {
+        cJSON *trace = cJSON_CreateString(trace_ids[i]);
+        if (!cJSON_AddItemToArray(traces, trace)) {
+            cJSON_Delete(trace);
+            goto done;
+        }
+    }
+    cJSON *result = cJSON_AddObjectToObject(root, "historical_result");
+    if (!result || !cJSON_AddNumberToObject(result, "observed", observed) ||
+        !cJSON_AddNumberToObject(result, "recovered", recovered))
+        goto done;
+    json = cJSON_PrintUnformatted(root);
+done:
+    cJSON_Delete(root);
+    return json;
+}
+
+memory_evolver_status memory_runtime_ingest_lesson(memory_runtime *rt, const char *source, const char *json,
+                                                    size_t len, char *record_id, size_t record_id_cap) {
+    if (!rt || !evolver_identifier(source) || !record_id || record_id_cap < MEM_ID_MAX)
+        return MEMORY_EVOLVER_UNAVAILABLE;
+    if (!json || !len || len > MEMORY_EVOLVER_BODY_MAX || memchr(json, '\0', len))
+        return MEMORY_EVOLVER_INVALID;
+    char *body = malloc(len + 1);
+    if (!body)
+        return MEMORY_EVOLVER_UNAVAILABLE;
+    memcpy(body, json, len);
+    body[len] = '\0';
+    /* cJSON values are NUL-terminated C strings and cannot retain embedded
+     * NULs in decoded identifiers. The protocol uses ASCII identifiers. */
+    cJSON *root = strstr(body, "\\u0000") ? NULL : cJSON_ParseWithLengthOpts(body, len + 1, NULL, 1);
+    free(body);
+    memory_evolver_status status = MEMORY_EVOLVER_INVALID;
+    if (!cJSON_IsObject(root) || cJSON_GetArraySize(root) != 4)
+        goto done;
+
+    const char *run_id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "run_id"));
+    const char *category = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "category"));
+    const cJSON *traces = cJSON_GetObjectItemCaseSensitive(root, "source_traces");
+    const cJSON *result = cJSON_GetObjectItemCaseSensitive(root, "historical_result");
+    int count = cJSON_GetArraySize(traces);
+    if (!evolver_run_id(run_id) || !evolver_identifier(category) || !cJSON_IsArray(traces) || count < 2 ||
+        count > 2000 || !cJSON_IsObject(result) || cJSON_GetArraySize(result) != 3)
+        goto done;
+    const char *result_category = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "category"));
+    const cJSON *observed = cJSON_GetObjectItemCaseSensitive(result, "observed");
+    const cJSON *recovered = cJSON_GetObjectItemCaseSensitive(result, "recovered");
+    if (!result_category || strcmp(category, result_category) || !bounded_count(observed, 3, 2000) ||
+        !bounded_count(recovered, 0, observed->valueint) || recovered->valueint * 2 <= observed->valueint)
+        goto done;
+    const char *ids[2000];
+    int i = 0;
+    const cJSON *trace;
+    cJSON_ArrayForEach(trace, traces) {
+        const char *id = cJSON_GetStringValue(trace);
+        if (!evolver_identifier(id))
+            goto done;
+        ids[i++] = id;
+    }
+    qsort(ids, (size_t)count, sizeof(ids[0]), trace_order);
+    for (i = 1; i < count; i++)
+        if (strcmp(ids[i - 1], ids[i]) == 0)
+            goto done;
+    char *metadata = evolver_metadata(source, run_id, category, ids, count, observed->valueint, recovered->valueint);
+    status = MEMORY_EVOLVER_UNAVAILABLE;
+    if (!metadata)
+        goto done;
+    char summary[352];
+    snprintf(summary, sizeof summary,
+             "Agent Evolver historical replay for %s failures: %d of %d recovered after one retry. "
+             "A runtime caller must independently verify idempotency before retrying.\n\n",
+             category, recovered->valueint, observed->valueint);
+    size_t content_size = strlen(summary) + strlen(metadata) + 2;
+    mem_record record = {0};
+    record.content = malloc(content_size);
+    if (record.content)
+        snprintf(record.content, content_size, "%s%s\n", summary, metadata);
+    free(metadata);
+    if (!record.content)
+        goto done;
+
+    char identity[120], digest[17], vector_id[MEM_ID_MAX + 2];
+    snprintf(identity, sizeof identity, "%s:%s", source, run_id);
+    hash_hex(digest, hash64(identity, strlen(identity)));
+    snprintf(record.id, sizeof record.id, "mem_evolver_%s", digest);
+    snprintf(record.title, sizeof record.title, "Historical retry evidence for %s", category);
+    snprintf(record.scope, sizeof record.scope, "global");
+    snprintf(record.source, sizeof record.source, "agent_evolver");
+    snprintf(record.origin_id, sizeof record.origin_id, "%s", record.id);
+    snprintf(record.evidence, sizeof record.evidence, "Authenticated producer %s, historical run %s", source, run_id);
+    record.type = MEMR_SEMANTIC;
+    record.status = MEM_STATUS_VERIFIED;
+    record.outcome = MEM_OUTCOME_SUCCESS;
+    record.version = 1;
+    record.importance = 0.60;
+    record.confidence = 0.85;
+    record.salience = 0.55;
+    record.created_ms = record.updated_ms = record.last_access_ms = time_now_ms();
+
+    mutex_lock(&rt->lock);
+    const mem_record *prior = mem_records_find(rt->records, record.id);
+    if (prior) {
+        status = strcmp(prior->source, record.source) == 0 && strcmp(prior->content, record.content) == 0
+            ? MEMORY_EVOLVER_DUPLICATE : MEMORY_EVOLVER_CONFLICT;
+    } else if (mem_records_put(rt->records, &record) == 0) {
+        snprintf(vector_id, sizeof vector_id, "r:%s", record.id);
+        vectorstore_add(rt->vectors, vector_id, record.content, "record");
+        status = MEMORY_EVOLVER_STORED;
+    }
+    if (status == MEMORY_EVOLVER_STORED || status == MEMORY_EVOLVER_DUPLICATE)
+        snprintf(record_id, record_id_cap, "%s", record.id);
+    mutex_unlock(&rt->lock);
+    free(record.content);
+done:
+    cJSON_Delete(root);
+    return status;
 }
 
 cJSON *memory_runtime_summary_records(memory_runtime *rt, const char *scope, size_t budget, int *too_large) {

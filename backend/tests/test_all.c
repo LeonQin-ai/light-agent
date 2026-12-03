@@ -10722,7 +10722,146 @@ static void test_crash_journal(void) {
     fs_remove("state-crash-journal-test/journal/tasks.jsonl"); fs_remove("state-crash-journal-test/journal"); fs_remove(root);
 }
 
+#ifdef _WIN32
+typedef struct retry_http_fixture {
+    HANDLE file;
+    int release_lock;
+    int queries;
+    int valid_request;
+    const char *response;
+    size_t position;
+} retry_http_fixture;
+
+static retry_http_fixture retry_fixture;
+
+static http_stream *retry_fixture_open(const char *base, const char *method, const char *path,
+                                       const char *body, const char *content_type, strmap *headers, int timeout) {
+    retry_http_fixture *fixture = &retry_fixture;
+    fixture->queries++;
+    fixture->position = 0;
+    fixture->valid_request = strcmp(base, "http://127.0.0.1:8085") == 0 && strcmp(method, "POST") == 0 &&
+        strcmp(path, "/v1/capabilities/retry-eligibility") == 0 && strcmp(content_type, "application/json") == 0 &&
+        strcmp(body, "{\"category\":\"tool\",\"idempotency_verified\":true,\"prior_retries\":0}") == 0 &&
+        !headers && timeout == 350;
+    if (fixture->release_lock) {
+        OVERLAPPED position = {0};
+        fixture->valid_request &= UnlockFileEx(fixture->file, 0, 64, 0, &position) != 0;
+    }
+    return (http_stream *)fixture;
+}
+
+static int retry_fixture_status(http_stream *stream) {
+    return stream ? 200 : 0;
+}
+
+static int retry_fixture_read(http_stream *stream, char *out, size_t capacity) {
+    retry_http_fixture *fixture = (retry_http_fixture *)stream;
+    size_t remaining = strlen(fixture->response + fixture->position);
+    size_t length = remaining < capacity ? remaining : capacity;
+    memcpy(out, fixture->response + fixture->position, length);
+    fixture->position += length;
+    return (int)length;
+}
+
+static void retry_fixture_close(http_stream *stream) { (void)stream; }
+
+static void test_evolver_native_retry(void) {
+    section("Evolver retries an interrupted file_read once");
+    char path[128], args[256];
+    snprintf(path, sizeof(path), "evolver-native-retry-%llu.txt", (unsigned long long)time_now_ms());
+    snprintf(args, sizeof(args), "{\"path\":\"%s\",\"offset_bytes\":3,\"max_bytes\":4}", path);
+    CHECK(fs_write_file(path, "0123456789", 10) == 0);
+    HANDLE file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE);
+    if (file == INVALID_HANDLE_VALUE) {
+        fs_remove(path);
+        return;
+    }
+    const char *previous = getenv("LIGHT_AGENT_EVOLVER_RETRY_URL");
+    char *previous_env = previous ? xstrdup(previous) : NULL;
+    const os_http_hooks *original = os_http_active();
+    os_http_hooks hooks = *original;
+    hooks.stream_open = retry_fixture_open;
+    hooks.stream_status = retry_fixture_status;
+    hooks.stream_read = retry_fixture_read;
+    hooks.stream_close = retry_fixture_close;
+    os_http_register(&hooks);
+    tool_registry *registry = tool_registry_new();
+    CHECK(tool_register(registry, tool_file_read()) == 0);
+    tool_ctx ctx = {0};
+    ctx.reg = registry;
+    ctx.trace = trace_new(16);
+    ctx.trace_task_id = 17;
+    const char *allow = "{\"retry_allowed\":true,\"release_id\":"
+                        "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}";
+    const char *deny = "{\"retry_allowed\":false,\"release_id\":null}";
+    struct case_data {
+        const char *base;
+        const char *answer;
+        int release_lock;
+        int queries;
+        int succeeds;
+    } cases[] = {
+        {"http://127.0.0.1:8085", allow, 1, 1, 1},
+        {"http://127.0.0.1:8085", allow, 0, 1, 0},
+        {"http://127.0.0.1:8085", deny, 1, 1, 0},
+        {"http://127.0.0.1:8085", "{\"retry_allowed\":true,\"release_id\":\"invalid\"}", 1, 1, 0},
+        {"http://127.0.0.1:8085", "{\"retry_allowed\":true,\"retry_allowed\":false}", 1, 1, 0},
+        {"http://localhost:8085", allow, 0, 0, 0},
+        {"", allow, 0, 0, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        struct case_data *test = &cases[i];
+        retry_fixture = (retry_http_fixture){file, test->release_lock, 0, 0, test->answer, 0};
+        _putenv_s("LIGHT_AGENT_EVOLVER_RETRY_URL", test->base);
+        OVERLAPPED position = {0};
+        CHECK(LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 64, 0, &position) != 0);
+        tool_result *result = tool_execute(registry, "file_read", args, &ctx);
+        CHECK(result && result->ok == test->succeeds);
+        CHECK(retry_fixture.queries == test->queries);
+        if (retry_fixture.queries)
+            CHECK(retry_fixture.valid_request);
+        if (result && result->ok)
+            CHECK(strstr(result->output, "\n3456") != NULL);
+        tool_result_free(result);
+        if (!retry_fixture.queries || !test->release_lock)
+            CHECK(UnlockFileEx(file, 0, 64, 0, &position) != 0);
+    }
+    _putenv_s("LIGHT_AGENT_EVOLVER_RETRY_URL", "http://127.0.0.1:8085");
+    retry_fixture.queries = 0;
+    tool_result *result = tool_execute(registry, "file_read", args, &ctx);
+    CHECK(result && result->ok && retry_fixture.queries == 0);
+    tool_result_free(result);
+    char *record = trace_json_task(ctx.trace, ctx.trace_task_id);
+    cJSON *spans = cJSON_Parse(record);
+    CHECK(cJSON_GetArraySize(spans) == 2);
+    for (int i = 0; i < cJSON_GetArraySize(spans); ++i) {
+        cJSON *span = cJSON_GetArrayItem(spans, i);
+        CHECK_STR(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(span, "name")), "evolver.file_read.retry");
+        CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(span, "status")) == (i == 0 ? 1 : -1));
+        CHECK(!cJSON_GetObjectItemCaseSensitive(span, "command") && !cJSON_GetObjectItemCaseSensitive(span, "result"));
+    }
+    cJSON_Delete(spans);
+    free(record);
+    trace_free(ctx.trace);
+    _putenv_s("LIGHT_AGENT_EVOLVER_RETRY_URL", previous_env ? previous_env : "");
+    free(previous_env);
+    tool_registry_free(registry);
+    os_http_register(original);
+    CloseHandle(file);
+    fs_remove(path);
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    if (argc == 2 && !strcmp(argv[1], "--evolver-native-retry")) {
+        test_evolver_native_retry();
+        printf("%d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], "--manju-import")) {
         test_manju_import();
         printf("%d passed, %d failed\n", g_pass, g_fail);
@@ -11024,6 +11163,9 @@ int main(int argc, char **argv) {
     test_utf8_paths();
     test_memory();
     test_snapshot_tx();
+#ifdef _WIN32
+    test_evolver_native_retry();
+#endif
     test_discovery_read_paths();
     test_existing_path_redaction();
     test_ssh_prompt_regex();

@@ -15,6 +15,7 @@
 #include "runtime/flow_store.h"
 #include "action/tools.h"
 #include "memory/memory.h"
+#include "memory/runtime.h"
 #include "memory/summary.h"
 #include "snapshot/snapshot.h"
 #include "infra/metrics.h"
@@ -3205,6 +3206,70 @@ static int h_memory(const http_request *req, http_response *resp, void *ud) {
     cJSON_Delete(root);
     http_resp_json(resp, s ? s : "{}");
     free(s);
+    return 0;
+}
+
+static int h_memory_evolution_lesson(const http_request *req, http_response *resp, void *ud) {
+    runtime_ctx *ctx = ud;
+    const char *token = getenv("COA_EVOLVER_LESSON_TOKEN");
+    size_t token_len = token ? strlen(token) : 0;
+    if (strcmp(req->path, "/v1/memory/evolution-lessons") != 0 || token_len < 32 || token_len > 256 ||
+        auth_check(ctx->auth, token)) {
+        resp->status = 404;
+        http_resp_json(resp, "{\"error\":\"evolution lesson import unavailable\"}");
+        return 0;
+    }
+    for (size_t i = 0; i < token_len; i++) {
+        unsigned char ch = (unsigned char)token[i];
+        if (ch <= ' ' || ch >= 127) {
+            resp->status = 404;
+            http_resp_json(resp, "{\"error\":\"evolution lesson import unavailable\"}");
+            return 0;
+        }
+    }
+    auth *producer = auth_new();
+    if (!producer || auth_add_key(producer, token) != 0) {
+        auth_free(producer);
+        resp->status = 503;
+        http_resp_json(resp, "{\"error\":\"evolution lesson import unavailable\"}");
+        return 0;
+    }
+    int authorized = auth_check_header(producer, req->authorization);
+    auth_free(producer);
+    if (!authorized) {
+        resp->status = 401;
+        http_resp_json(resp, "{\"error\":\"unauthorized evolution lesson producer\"}");
+        return 0;
+    }
+    if (req->body_len > MEMORY_EVOLVER_BODY_MAX) {
+        resp->status = 413;
+        http_resp_json(resp, "{\"error\":\"evolution lesson exceeds input limit\"}");
+        return 0;
+    }
+    const char *source = getenv("COA_EVOLVER_LESSON_SOURCE");
+    char record_id[64];
+    memory_evolver_status status = memory_runtime_ingest_lesson(
+        ctx->memory_v3, source && *source ? source : "agent-evolver", req->body, req->body_len,
+        record_id, sizeof(record_id));
+    switch (status) {
+    case MEMORY_EVOLVER_STORED:
+    case MEMORY_EVOLVER_DUPLICATE:
+        http_resp_appendf(resp, "{\"ok\":true,\"record_id\":\"%s\",\"duplicate\":%s}",
+                          record_id, status == MEMORY_EVOLVER_DUPLICATE ? "true" : "false");
+        break;
+    case MEMORY_EVOLVER_INVALID:
+        resp->status = 400;
+        http_resp_json(resp, "{\"error\":\"invalid evolution lesson evidence\"}");
+        break;
+    case MEMORY_EVOLVER_CONFLICT:
+        resp->status = 409;
+        http_resp_json(resp, "{\"error\":\"evolution run ID already has different evidence\"}");
+        break;
+    default:
+        resp->status = 503;
+        http_resp_json(resp, "{\"error\":\"evolution lesson persistence unavailable\"}");
+        break;
+    }
     return 0;
 }
 
@@ -7428,6 +7493,7 @@ int api_attach(runtime_ctx *ctx) {
     http_server_route(ctx->http, "POST", "/v1/memory/summary", h_memory_summary, ctx);
     http_server_route(ctx->http, "DELETE", "/v1/memory/summary", h_memory_summary, ctx);
     http_server_route(ctx->http, "GET", "/v1/memory", h_memory, ctx);
+    http_server_route(ctx->http, "POST", "/v1/memory/evolution-lessons", h_memory_evolution_lesson, ctx);
     http_server_route(ctx->http, "GET", "/v1/blackboard", h_blackboard, ctx);
     http_server_route(ctx->http, "POST", "/v1/blackboard", h_blackboard_put, ctx);
     http_server_route(ctx->http, "GET", "/v1/agents", h_agents, ctx);

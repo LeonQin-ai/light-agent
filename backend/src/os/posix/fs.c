@@ -15,6 +15,7 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <errno.h>
+#include "../fs_read_page_internal.h"
 
 char *fs_absolute_path(const char *path) {
     if (!path || !*path) path = ".";
@@ -62,22 +63,13 @@ char *fs_read_file(const char *path) {
 
 char *fs_read_file_slice(const char *path, uint64_t offset, size_t max_bytes,
                          size_t *read_bytes, int *has_more) {
-    FILE *f = fopen(path, "rb");
-    if (!f || max_bytes == (size_t)-1 || offset > INT64_MAX) {
-        if (f) fclose(f);
-        return NULL;
-    }
-    if (fseeko(f, (off_t)offset, SEEK_SET) != 0) { fclose(f); return NULL; }
-    char *buf = malloc(max_bytes + 2);
-    if (!buf) { fclose(f); return NULL; }
-    size_t got = fread(buf, 1, max_bytes + 1, f);
-    int error = ferror(f);
-    fclose(f);
-    if (error) { free(buf); return NULL; }
-    if (read_bytes) *read_bytes = got > max_bytes ? max_bytes : got;
-    if (has_more) *has_more = got > max_bytes;
-    buf[got > max_bytes ? max_bytes : got] = '\0';
-    return buf;
+    return fs_read_file_slice_retry(path, offset, max_bytes, read_bytes, has_more, NULL, NULL);
+}
+
+char *fs_read_file_slice_retry(const char *path, uint64_t offset, size_t max_bytes,
+                              size_t *read_bytes, int *has_more,
+                              fs_read_retry_check check, void *context) {
+    return read_file_page(fopen(path, "rb"), offset, max_bytes, read_bytes, has_more, check, context);
 }
 
 int fs_write_file(const char *path, const void *data, size_t len) {

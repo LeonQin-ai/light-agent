@@ -2,6 +2,8 @@
 #include "action/tools.h"
 #include "os/os_fs.h"
 #include "infra/util.h"
+#include "infra/trace.h"
+#include "os/http.h"
 #include "os/os_thread.h"
 #include "runtime/policy_engine.h"
 #include "api/attachment.h"
@@ -235,6 +237,76 @@ static char *resolve_path(const tool_ctx *ctx, const char *path) {
     return xstrdup(full);
 }
 
+static const char *file_retry_service(void) {
+    static const char prefix[] = "http://127.0.0.1:";
+    const char *base = getenv("LIGHT_AGENT_EVOLVER_RETRY_URL");
+    if (!base || strncmp(base, prefix, sizeof(prefix) - 1) != 0)
+        return NULL;
+    const char *port = base + sizeof(prefix) - 1;
+    size_t digits = strlen(port);
+    if (digits == 0 || digits > 5)
+        return NULL;
+    unsigned number = 0;
+    for (; *port; ++port) {
+        if (*port < '0' || *port > '9')
+            return NULL;
+        number = number * 10 + (unsigned)(*port - '0');
+    }
+    return number > 0 && number <= 65535 ? base : NULL;
+}
+
+typedef struct file_retry_request {
+    const char *base;
+    const tool_ctx *tool;
+    int64_t span;
+} file_retry_request;
+
+static int file_retry_cancelled(const file_retry_request *request) {
+    return http_cancel_requested() ||
+           (request->tool && request->tool->should_abort && request->tool->should_abort(request->tool->abort_ud));
+}
+
+static int file_retry_approved(void *context) {
+    file_retry_request *request = context;
+    if (file_retry_cancelled(request))
+        return 0;
+    /* Transmit no path, source bytes, task or session context. The native read
+     * has already verified an idempotent attempt on the same descriptor. */
+    static const char body[] = "{\"category\":\"tool\",\"idempotency_verified\":true,\"prior_retries\":0}";
+    http_stream *stream = http_stream_open(request->base, "POST", "/v1/capabilities/retry-eligibility",
+                                           body, "application/json", NULL, 350);
+    if (!stream)
+        return 0;
+    char response[512];
+    size_t length = 0;
+    int count = -1;
+    if (http_stream_status(stream) == 200) {
+        while (length < sizeof(response) - 1 && !file_retry_cancelled(request)) {
+            count = http_stream_read(stream, response + length, sizeof(response) - 1 - length);
+            if (count <= 0)
+                break;
+            length += (size_t)count;
+        }
+    }
+    http_stream_close(stream);
+    if (count != 0 || length == 0 || file_retry_cancelled(request) || memchr(response, 0, length))
+        return 0;
+    response[length] = '\0';
+
+    cJSON *payload = cJSON_ParseWithLengthOpts(response, length + 1, NULL, 1);
+    const cJSON *allowed = cJSON_GetObjectItemCaseSensitive(payload, "retry_allowed");
+    const char *release = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(payload, "release_id"));
+    int approved = cJSON_IsObject(payload) && cJSON_GetArraySize(payload) == 2 &&
+                   cJSON_IsTrue(allowed) && release && strlen(release) == 64 &&
+                   strspn(release, "0123456789abcdef") == 64;
+    cJSON_Delete(payload);
+    if (!approved || file_retry_cancelled(request))
+        return 0;
+    if (request->tool)
+        request->span = trace_begin_task(request->tool->trace, request->tool->trace_task_id, "evolver.file_read.retry");
+    return 1;
+}
+
 const char *tool_file_image_mime(const unsigned char *p,size_t n) {
     if(n>=24 && !memcmp(p,"\x89PNG\r\n\x1a\n",8) && !memcmp(p+12,"IHDR",4))return "image/png";
     if(n>=4 && p[0]==255 && p[1]==216 && p[2]==255)return "image/jpeg";
@@ -366,8 +438,13 @@ static tool_result *file_read_exec(const tool *self, const tool_ctx *ctx, const 
     if (version && *session)
         cache_hit = file_page_get(session, rp, version, offset, page_bytes,
                                   &content, &read_bytes, &has_more);
-    if (!cache_hit)
-        content = fs_read_file_slice(rp, offset, page_bytes, &read_bytes, &has_more);
+    if (!cache_hit) {
+        file_retry_request retry = {file_retry_service(), ctx, 0};
+        content = fs_read_file_slice_retry(rp, offset, page_bytes, &read_bytes, &has_more,
+                                           retry.base ? file_retry_approved : NULL, &retry);
+        if (retry.span)
+            trace_end(ctx->trace, retry.span, content ? 1 : -1);
+    }
     cJSON_Delete(args);
     if (!content) {
         char msg[4096];

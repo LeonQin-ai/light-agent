@@ -25,6 +25,19 @@ int memory_runtime_learn(memory_runtime *rt, const char *scope,
                          const char *task, const char *answer,
                          int successful_tools, int all_actions_ok);
 
+/* Import a structured, authenticated Evolver observation into the canonical
+ * record store. source identifies the configured producer namespace. */
+#define MEMORY_EVOLVER_BODY_MAX (208u * 1024u)
+typedef enum {
+    MEMORY_EVOLVER_STORED = 0,
+    MEMORY_EVOLVER_DUPLICATE,
+    MEMORY_EVOLVER_INVALID,
+    MEMORY_EVOLVER_CONFLICT,
+    MEMORY_EVOLVER_UNAVAILABLE
+} memory_evolver_status;
+memory_evolver_status memory_runtime_ingest_lesson(memory_runtime *rt, const char *source, const char *json,
+                                                    size_t len, char *record_id, size_t record_id_cap);
+
 int memory_runtime_count(memory_runtime *rt);
 
 #ifdef __cplusplus
