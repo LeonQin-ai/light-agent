@@ -3767,6 +3767,82 @@ static int h_trace_history(const http_request *req, http_response *resp, void *u
     return 0;
 }
 
+static int trace_page_query(const char *query, char after[TASKLOG_TRACE_CURSOR_MAX], unsigned *limit) {
+    int seen_after = 0, seen_limit = 0;
+    after[0] = '\0';
+    *limit = 100;
+    for (const char *p = query; p && *p;) {
+        const char *end = strchr(p, '&');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len >= 6 && memcmp(p, "after=", 6) == 0 && !seen_after) {
+            size_t size = len - 6;
+            if (size >= TASKLOG_TRACE_CURSOR_MAX)
+                return -1;
+            memcpy(after, p + 6, size);
+            after[size] = '\0';
+            seen_after = 1;
+        } else if (len >= 7 && len <= 9 && memcmp(p, "limit=", 6) == 0 && !seen_limit) {
+            unsigned count = 0;
+            for (size_t i = 6; i < len; i++) {
+                if (p[i] < '0' || p[i] > '9')
+                    return -1;
+                count = count * 10 + (unsigned)(p[i] - '0');
+            }
+            if (count < 1 || count > 100)
+                return -1;
+            *limit = count;
+            seen_limit = 1;
+        } else {
+            return -1;
+        }
+        p = end ? end + 1 : NULL;
+    }
+    return 0;
+}
+
+static int h_trace_history_page(const http_request *req, http_response *resp, void *ud) {
+    runtime_ctx *ctx = ud;
+    if (!authz_ok(ctx, req, resp))
+        return 0;
+    if (strcmp(req->path, "/v1/trace/history/page") != 0) {
+        resp->status = 404;
+        http_resp_json(resp, "{\"error\":\"unknown trace page route\"}");
+        return 0;
+    }
+    char after[TASKLOG_TRACE_CURSOR_MAX];
+    unsigned limit;
+    char *page = NULL;
+    tasklog_trace_result result = trace_page_query(req->query, after, &limit) == 0
+        ? tasklog_trace_page(ctx->tasklog, after, limit, &page) : TASKLOG_TRACE_CURSOR_INVALID;
+    switch (result) {
+    case TASKLOG_TRACE_PAGE_OK:
+        http_resp_json(resp, page);
+        free(page);
+        return 0;
+    case TASKLOG_TRACE_CURSOR_INVALID:
+        resp->status = 400;
+        http_resp_json(resp, "{\"code\":\"TRACE_CURSOR_INVALID\"}");
+        return 0;
+    case TASKLOG_TRACE_RECORD_LIMIT:
+        resp->status = 422;
+        http_resp_json(resp, "{\"code\":\"TRACE_RECORD_TOO_LARGE\"}");
+        return 0;
+    case TASKLOG_TRACE_CURSOR_ROTATED:
+    case TASKLOG_TRACE_CURSOR_TRUNCATED:
+    case TASKLOG_TRACE_CURSOR_CHANGED: {
+        const char *reason = result == TASKLOG_TRACE_CURSOR_ROTATED ? "rotated" :
+            result == TASKLOG_TRACE_CURSOR_TRUNCATED ? "truncated" : "changed";
+        resp->status = 409;
+        http_resp_appendf(resp, "{\"code\":\"TRACE_CURSOR_EXPIRED\",\"reason\":\"%s\"}", reason);
+        return 0;
+    }
+    default:
+        resp->status = 503;
+        http_resp_json(resp, "{\"code\":\"TRACE_JOURNAL_UNAVAILABLE\"}");
+        return 0;
+    }
+}
+
 static int h_routes(const http_request *req, http_response *resp, void *ud) {
     runtime_ctx *ctx = (runtime_ctx *)ud;
     char *s;
@@ -7503,6 +7579,7 @@ int api_attach(runtime_ctx *ctx) {
     http_server_route(ctx->http, "DELETE", "/v1/agents/", h_agent_delete, ctx);
     http_server_route(ctx->http, "GET", "/v1/snapshots", h_snapshots, ctx);
     http_server_route(ctx->http, "POST", "/v1/snapshots/rollback", h_snapshot_rollback, ctx);
+    http_server_route(ctx->http, "GET", "/v1/trace/history/page", h_trace_history_page, ctx);
     http_server_route(ctx->http, "GET", "/v1/trace/history", h_trace_history, ctx);
     http_server_route(ctx->http, "GET", "/v1/trace", h_trace, ctx);
     http_server_route(ctx->http, "GET", "/v1/market/status", h_market_status, ctx);

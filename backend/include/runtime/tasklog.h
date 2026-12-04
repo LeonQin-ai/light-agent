@@ -33,6 +33,19 @@ int tasklog_permission_mode(tasklog *tl,int64_t id);
 
 /* Last `limit` records as a JSON array (caller frees). NULL tl → "[]". */
 char *tasklog_json(tasklog *tl, int limit);
+/* Incremental trace-only view in journal order. The cursor is opaque and
+ * scoped to this journal generation. A successful page is malloc'd. */
+#define TASKLOG_TRACE_CURSOR_MAX 72
+typedef enum {
+    TASKLOG_TRACE_PAGE_OK = 0,
+    TASKLOG_TRACE_CURSOR_INVALID,
+    TASKLOG_TRACE_CURSOR_ROTATED,
+    TASKLOG_TRACE_CURSOR_TRUNCATED,
+    TASKLOG_TRACE_CURSOR_CHANGED,
+    TASKLOG_TRACE_RECORD_LIMIT,
+    TASKLOG_TRACE_PAGE_ERROR
+} tasklog_trace_result;
+tasklog_trace_result tasklog_trace_page(tasklog *tl, const char *after, unsigned limit, char **page);
 /* Complete session history, retaining the latest transition of each task. */
 char *tasklog_session_json(tasklog *tl,const char *session);
 /* Compact latest status per session; cached after one journal scan. */

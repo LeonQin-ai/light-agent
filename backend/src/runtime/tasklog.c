@@ -1,4 +1,8 @@
 /* tasklog.c — durable task journal. See tasklog.h. */
+#ifndef _WIN32
+#define _FILE_OFFSET_BITS 64
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "runtime/tasklog.h"
 #include "infra/util.h"
 #include "os/os_fs.h"
@@ -8,6 +12,15 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <errno.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <io.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include "cJSON.h"
 
 
@@ -216,6 +229,310 @@ char *tasklog_json(tasklog *tl, int limit) {
     s = cJSON_PrintUnformatted(arr);
     cJSON_Delete(arr);
     return s ? s : xstrdup("[]");
+}
+
+/* A page scans a fixed snapshot of the append-only journal. The file identity
+ * distinguishes rotation, while an anchor over the most recent public
+ * record's metadata detects changed contents without publishing user data. */
+#define TRACE_LINE_LIMIT (32u * 1024u * 1024u)
+
+typedef struct {
+    uint64_t file;
+    uint64_t offset;
+    uint64_t anchor_offset;
+    uint64_t anchor;
+} trace_cursor;
+
+static int journal_seek(FILE *file, uint64_t offset) {
+    if (offset > INT64_MAX)
+        return -1;
+#ifdef _WIN32
+    return _fseeki64(file, (int64_t)offset, SEEK_SET);
+#else
+    return fseeko(file, (off_t)offset, SEEK_SET);
+#endif
+}
+
+static int journal_identity(FILE *file, uint64_t *generation, uint64_t *size) {
+#ifdef _WIN32
+    BY_HANDLE_FILE_INFORMATION info;
+    intptr_t handle = _get_osfhandle(_fileno(file));
+    if (handle == -1 || !GetFileInformationByHandle((HANDLE)handle, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        return -1;
+    const uint64_t identity[] = {
+        info.dwVolumeSerialNumber,
+        ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow,
+        ((uint64_t)info.ftCreationTime.dwHighDateTime << 32) | info.ftCreationTime.dwLowDateTime
+    };
+    *size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+#else
+    struct stat info;
+    if (fstat(fileno(file), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0)
+        return -1;
+    const uint64_t identity[] = { (uint64_t)info.st_dev, (uint64_t)info.st_ino };
+    *size = (uint64_t)info.st_size;
+#endif
+    *generation = hash64(identity, sizeof identity);
+    return *size <= INT64_MAX ? 0 : -1;
+}
+
+static int trace_cursor_parse(const char *text, trace_cursor *cursor) {
+    memset(cursor, 0, sizeof(*cursor));
+    if (!text || !*text)
+        return 0;
+    if (strlen(text) != 70 || memcmp(text, "v1.", 3) != 0)
+        return -1;
+    uint64_t values[4] = {0};
+    const char *p = text + 3;
+    for (unsigned i = 0; i < 4; i++) {
+        for (unsigned digit = 0; digit < 16; digit++, p++) {
+            unsigned char c = (unsigned char)*p;
+            if (c >= '0' && c <= '9')
+                values[i] = values[i] * 16 + (c - '0');
+            else if (c >= 'a' && c <= 'f')
+                values[i] = values[i] * 16 + (c - 'a' + 10);
+            else
+                return -1;
+        }
+        if (i < 3 && *p++ != '.')
+            return -1;
+    }
+    *cursor = (trace_cursor){values[0], values[1], values[2], values[3]};
+    if (cursor->offset > INT64_MAX || (cursor->anchor && cursor->anchor_offset >= cursor->offset) ||
+        (!cursor->anchor && cursor->anchor_offset))
+        return -1;
+    return 0;
+}
+
+/* Returns 1 on a complete line, 0 for a partial tail, -1 for I/O/allocation
+ * failure, -2 when one record exceeds the configured safety bound. */
+static int read_trace_line(FILE *file, uint64_t available, char **buffer, size_t *capacity, size_t *consumed) {
+    *consumed = 0;
+    while (*consumed < available) {
+        int ch = fgetc(file);
+        if (ch == EOF)
+            return -1;
+        if (ch == '\n') {
+            if (*consumed)
+                (*buffer)[*consumed] = '\0';
+            (*consumed)++;
+            return 1;
+        }
+        if (*consumed >= TRACE_LINE_LIMIT)
+            return -2;
+        if (*consumed + 1 >= *capacity) {
+            size_t next = *capacity ? *capacity * 2 : 4096;
+            if (next > TRACE_LINE_LIMIT + 1u)
+                next = TRACE_LINE_LIMIT + 1u;
+            char *grown = realloc(*buffer, next);
+            if (!grown)
+                return -1;
+            *buffer = grown;
+            *capacity = next;
+        }
+        (*buffer)[(*consumed)++] = (char)ch;
+    }
+    return 0;
+}
+
+static cJSON *parse_trace_line(const char *line, size_t len) {
+    if (!line || !len || memchr(line, '\0', len))
+        return NULL;
+    if (str_utf8_valid_n(line, (long long)len))
+        return cJSON_ParseWithLengthOpts(line, len + 1, NULL, 1);
+    char *smoothed = str_utf8_sanitize(line);
+    cJSON *record = smoothed ? cJSON_ParseWithOpts(smoothed, NULL, 1) : NULL;
+    free(smoothed);
+    return record;
+}
+
+static uint64_t trace_anchor(cJSON *record) {
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(record, "id");
+    const cJSON *ts = cJSON_GetObjectItemCaseSensitive(record, "ts");
+    const char *status = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(record, "status"));
+    if (!cJSON_IsNumber(id) || !cJSON_IsNumber(ts) || !status || strlen(status) > 24)
+        return 0;
+    char metadata[120];
+    int size = snprintf(metadata, sizeof metadata, "%.17g|%.17g|%s", id->valuedouble, ts->valuedouble, status);
+    return size > 0 && (size_t)size < sizeof metadata ? hash64(metadata, (size_t)size) : 0;
+}
+
+static int trace_is_terminal(cJSON *record) {
+    const char *s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(record, "status"));
+    return s && (!strcmp(s,"DONE") || !strcmp(s,"FAILED") || !strcmp(s,"TIMEOUT") ||
+                 !strcmp(s,"CANCELLED") || !strcmp(s,"INTERRUPTED"));
+}
+
+static int trace_copy_field(cJSON *output, const cJSON *input, const char *name, int string, size_t max_len) {
+    const cJSON *field = cJSON_GetObjectItemCaseSensitive(input, name);
+    if (string) {
+        const char *value = cJSON_GetStringValue(field);
+        return !value || strlen(value) > max_len || cJSON_AddStringToObject(output, name, value);
+    }
+    return !cJSON_IsNumber(field) || cJSON_AddNumberToObject(output, name, field->valuedouble);
+}
+
+static int append_trace_event(cJSON *records, cJSON *record) {
+    const cJSON *spans = cJSON_GetObjectItemCaseSensitive(record, "spans");
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(record, "id");
+    if (!trace_is_terminal(record) || !cJSON_IsArray(spans) || !cJSON_IsNumber(id) ||
+        id->valuedouble < 0 || id->valuedouble >= 9007199254740991.0)
+        return 0;
+    cJSON *entry = cJSON_CreateObject();
+    if (!entry)
+        return -1;
+    if (!trace_copy_field(entry, record, "id", 0, 0) || !trace_copy_field(entry, record, "status", 1, 24) ||
+        !trace_copy_field(entry, record, "session", 1, 128) || !trace_copy_field(entry, record, "ts", 0, 0))
+        goto failed;
+    cJSON *dst = cJSON_AddArrayToObject(entry, "spans");
+    if (!dst)
+        goto failed;
+    const cJSON *span;
+    unsigned remaining = 128;
+    cJSON_ArrayForEach(span, spans) {
+        if (remaining == 0)
+            break;
+        if (!cJSON_IsObject(span))
+            continue;
+        cJSON *item = cJSON_CreateObject();
+        if (!cJSON_AddItemToArray(dst, item)) {
+            cJSON_Delete(item);
+            goto failed;
+        }
+        remaining--;
+        static const char *numbers[] = {"id", "task_id", "start_ms", "end_ms", "duration_ms", "status"};
+        for (size_t i = 0; i < sizeof numbers / sizeof numbers[0]; i++)
+            if (!trace_copy_field(item, span, numbers[i], 0, 0))
+                goto failed;
+        if (!trace_copy_field(item, span, "name", 1, 120))
+            goto failed;
+    }
+    if (!cJSON_AddItemToArray(records, entry))
+        goto failed;
+    return 1;
+failed:
+    cJSON_Delete(entry);
+    return -1;
+}
+
+tasklog_trace_result tasklog_trace_page(tasklog *tl, const char *after, unsigned limit, char **page) {
+    if (!tl || !page)
+        return TASKLOG_TRACE_PAGE_ERROR;
+    *page = NULL;
+    trace_cursor cursor;
+    if (limit < 1 || limit > 100 || trace_cursor_parse(after, &cursor) != 0)
+        return TASKLOG_TRACE_CURSOR_INVALID;
+    int resume = after && *after;
+    uint64_t size = 0, generation = 0;
+    mutex_lock(&tl->mtx);
+    FILE *file = fopen(tl->path, "rb");
+    int missing = !file && errno == ENOENT;
+    int opened = file && journal_identity(file, &generation, &size) == 0;
+    mutex_unlock(&tl->mtx);
+    if (!opened && !missing) {
+        if (file)
+            fclose(file);
+        return TASKLOG_TRACE_PAGE_ERROR;
+    }
+    tasklog_trace_result status = TASKLOG_TRACE_PAGE_ERROR;
+    cJSON *root = NULL;
+    char *line = NULL;
+    size_t capacity = 0;
+    unsigned skipped = 0, count = 0;
+    int more = 0;
+    if (resume && (!file || generation != cursor.file)) {
+        status = TASKLOG_TRACE_CURSOR_ROTATED;
+        goto done;
+    }
+    if (resume && size < cursor.offset) {
+        status = TASKLOG_TRACE_CURSOR_TRUNCATED;
+        goto done;
+    }
+    if (file && cursor.offset) {
+        if (journal_seek(file, cursor.offset - 1) != 0 || fgetc(file) != '\n') {
+            status = TASKLOG_TRACE_CURSOR_CHANGED;
+            goto done;
+        }
+        if (cursor.anchor) {
+            size_t used;
+            if (journal_seek(file, cursor.anchor_offset) != 0 ||
+                read_trace_line(file, cursor.offset - cursor.anchor_offset, &line, &capacity, &used) != 1) {
+                status = TASKLOG_TRACE_CURSOR_CHANGED;
+                goto done;
+            }
+            cJSON *anchored = parse_trace_line(line, used - 1);
+            uint64_t anchor = trace_anchor(anchored);
+            cJSON_Delete(anchored);
+            if (anchor != cursor.anchor) {
+                status = TASKLOG_TRACE_CURSOR_CHANGED;
+                goto done;
+            }
+        }
+    }
+
+    root = cJSON_CreateObject();
+    cJSON *records = root ? cJSON_AddArrayToObject(root, "records") : NULL;
+    if (!records)
+        goto done;
+    if (file && journal_seek(file, cursor.offset) != 0)
+        goto done;
+    uint64_t start = cursor.offset;
+    for (unsigned scanned = 0; cursor.offset < size; scanned++) {
+        if (count == limit || scanned == 512 || cursor.offset - start >= TRACE_LINE_LIMIT) {
+            more = 1;
+            break;
+        }
+        size_t used;
+        int read = read_trace_line(file, size - cursor.offset, &line, &capacity, &used);
+        if (read == 0)
+            break; /* Never advance past a torn/in-flight line. */
+        if (read == -2) {
+            if (cursor.offset != start) {
+                more = 1;
+                break;
+            }
+            status = TASKLOG_TRACE_RECORD_LIMIT;
+            goto done;
+        }
+        if (read < 0)
+            goto done;
+        cJSON *record = parse_trace_line(line, used - 1);
+        if (cJSON_IsObject(record)) {
+            int added = append_trace_event(records, record);
+            uint64_t anchor = trace_anchor(record);
+            cJSON_Delete(record);
+            if (added < 0)
+                goto done;
+            count += (unsigned)added;
+            if (anchor) {
+                cursor.anchor_offset = cursor.offset;
+                cursor.anchor = anchor;
+            }
+        } else {
+            cJSON_Delete(record);
+            if (used > 1)
+                skipped++;
+        }
+        cursor.offset += used;
+    }
+    char next[TASKLOG_TRACE_CURSOR_MAX] = "";
+    if (file)
+        snprintf(next, sizeof next, "v1.%016llx.%016llx.%016llx.%016llx", (unsigned long long)generation,
+                 (unsigned long long)cursor.offset, (unsigned long long)cursor.anchor_offset,
+                 (unsigned long long)cursor.anchor);
+    if (!cJSON_AddStringToObject(root, "next_cursor", next) || !cJSON_AddBoolToObject(root, "has_more", more) ||
+        !cJSON_AddNumberToObject(root, "skipped_records", skipped))
+        goto done;
+    *page = cJSON_PrintUnformatted(root);
+    if (*page)
+        status = TASKLOG_TRACE_PAGE_OK;
+done:
+    cJSON_Delete(root);
+    free(line);
+    if (file)
+        fclose(file);
+    return status;
 }
 
 char *tasklog_session_states_json(tasklog *tl){
