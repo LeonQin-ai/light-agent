@@ -3,6 +3,7 @@
 #include "os/os_fs.h"
 #include "infra/util.h"
 #include "infra/trace.h"
+#include "infra/evolver_status.h"
 #include "os/http.h"
 #include "os/os_thread.h"
 #include "runtime/policy_engine.h"
@@ -237,24 +238,6 @@ static char *resolve_path(const tool_ctx *ctx, const char *path) {
     return xstrdup(full);
 }
 
-static const char *file_retry_service(void) {
-    static const char prefix[] = "http://127.0.0.1:";
-    const char *base = getenv("LIGHT_AGENT_EVOLVER_RETRY_URL");
-    if (!base || strncmp(base, prefix, sizeof(prefix) - 1) != 0)
-        return NULL;
-    const char *port = base + sizeof(prefix) - 1;
-    size_t digits = strlen(port);
-    if (digits == 0 || digits > 5)
-        return NULL;
-    unsigned number = 0;
-    for (; *port; ++port) {
-        if (*port < '0' || *port > '9')
-            return NULL;
-        number = number * 10 + (unsigned)(*port - '0');
-    }
-    return number > 0 && number <= 65535 ? base : NULL;
-}
-
 typedef struct file_retry_request {
     const char *base;
     const tool_ctx *tool;
@@ -273,7 +256,7 @@ static int file_retry_approved(void *context) {
     /* Transmit no path, source bytes, task or session context. The native read
      * has already verified an idempotent attempt on the same descriptor. */
     static const char body[] = "{\"category\":\"tool\",\"idempotency_verified\":true,\"prior_retries\":0}";
-    http_stream *stream = http_stream_open(request->base, "POST", "/v1/capabilities/retry-eligibility",
+    http_stream *stream = http_stream_open(request->base, "POST", EVOLVER_RETRY_PATH,
                                            body, "application/json", NULL, 350);
     if (!stream)
         return 0;
@@ -303,7 +286,7 @@ static int file_retry_approved(void *context) {
     if (!approved || file_retry_cancelled(request))
         return 0;
     if (request->tool)
-        request->span = trace_begin_task(request->tool->trace, request->tool->trace_task_id, "evolver.file_read.retry");
+        request->span = trace_begin_task(request->tool->trace, request->tool->trace_task_id, EVOLVER_FILE_READ_RETRY_SPAN);
     return 1;
 }
 
@@ -439,7 +422,7 @@ static tool_result *file_read_exec(const tool *self, const tool_ctx *ctx, const 
         cache_hit = file_page_get(session, rp, version, offset, page_bytes,
                                   &content, &read_bytes, &has_more);
     if (!cache_hit) {
-        file_retry_request retry = {file_retry_service(), ctx, 0};
+        file_retry_request retry = {evolver_retry_service(), ctx, 0};
         content = fs_read_file_slice_retry(rp, offset, page_bytes, &read_bytes, &has_more,
                                            retry.base ? file_retry_approved : NULL, &retry);
         if (retry.span)

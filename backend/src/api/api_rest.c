@@ -23,6 +23,7 @@
 #include "infra/config.h"
 #include "security/secret.h"
 #include "infra/catalog.h"
+#include "infra/evolver_status.h"
 #include "infra/logging.h"
 #include "llm/llm.h"
 #include "llm/image.h"
@@ -144,6 +145,33 @@ static const char *task_status_str(task_status st) {
     default:
         return "UNKNOWN";
     }
+}
+
+static void add_file_read_recovery(cJSON *task) {
+    cJSON *evolution = cJSON_AddObjectToObject(task, "evolution");
+    if (evolution)
+        cJSON_AddBoolToObject(evolution, "file_read_recovered", 1);
+}
+
+static int journal_file_read_recovered(const cJSON *record) {
+    const char *status = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(record, "status"));
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(record, "id");
+    const cJSON *spans = cJSON_GetObjectItemCaseSensitive(record, "spans");
+    if (!status || strcmp(status, "DONE") || !cJSON_IsNumber(id) || !cJSON_IsArray(spans))
+        return 0;
+    const cJSON *span;
+    cJSON_ArrayForEach(span, spans) {
+        const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(span, "name"));
+        const cJSON *task_id = cJSON_GetObjectItemCaseSensitive(span, "task_id");
+        const cJSON *ended = cJSON_GetObjectItemCaseSensitive(span, "end_ms");
+        const cJSON *result = cJSON_GetObjectItemCaseSensitive(span, "status");
+        if (name && !strcmp(name, EVOLVER_FILE_READ_RETRY_SPAN) &&
+            cJSON_IsNumber(task_id) && task_id->valuedouble == id->valuedouble &&
+            cJSON_IsNumber(ended) && ended->valuedouble > 0 &&
+            cJSON_IsNumber(result) && result->valuedouble == 1.0)
+            return 1;
+    }
+    return 0;
 }
 
 static void scheduler_submit_error(http_response *resp, int64_t id) {
@@ -466,6 +494,8 @@ static int h_task_get(const http_request *req, http_response *resp, void *ud) {
         cJSON_AddStringToObject(o, "input", t->input);
     if (t->status >= TS_DONE && t->output)
         cJSON_AddStringToObject(o, "output", t->output);
+    if (t->status == TS_DONE && trace_task_succeeded(ctx->trace, t->id, EVOLVER_FILE_READ_RETRY_SPAN))
+        add_file_read_recovery(o);
     /* live progress of the running agent loop (runs are serialized, so the
      * reasoning engine's progress IS this task's progress). Polled without
      * a lock — display-grade accuracy. Flow container tasks (userdata==2)
@@ -3046,6 +3076,8 @@ static int h_chat_history(const http_request *req, http_response *resp, void *ud
             if (v)
                 cJSON_AddItemToObject(run, fields[i], cJSON_Duplicate(v, 1));
         }
+        if (journal_file_read_recovered(record))
+            add_file_read_recovery(run);
         cJSON_AddItemToArray(runs, run);
     }
     cJSON_Delete(records);
@@ -3672,6 +3704,23 @@ static int h_favicon(const http_request *req, http_response *resp, void *ud) {
     (void)req;
     (void)ud;
     resp->status = 204;
+    return 0;
+}
+
+static int h_evolution_overview(const http_request *req, http_response *resp, void *ud) {
+    if (!authz_ok(ud, req, resp))
+        return 0;
+    if (strcmp(req->path, EVOLVER_OVERVIEW_PATH) != 0) {
+        resp->status = 404;
+        http_resp_json(resp, "{\"error\":\"not found\"}");
+        return 0;
+    }
+    snprintf(resp->cache_control, sizeof resp->cache_control, "no-store");
+    char *json = evolver_overview_json();
+    if (!json)
+        return -1;
+    http_resp_json(resp, json);
+    free(json);
     return 0;
 }
 
@@ -7579,6 +7628,7 @@ int api_attach(runtime_ctx *ctx) {
     http_server_route(ctx->http, "DELETE", "/v1/agents/", h_agent_delete, ctx);
     http_server_route(ctx->http, "GET", "/v1/snapshots", h_snapshots, ctx);
     http_server_route(ctx->http, "POST", "/v1/snapshots/rollback", h_snapshot_rollback, ctx);
+    http_server_route_concurrent(ctx->http, "GET", EVOLVER_OVERVIEW_PATH, h_evolution_overview, ctx);
     http_server_route(ctx->http, "GET", "/v1/trace/history/page", h_trace_history_page, ctx);
     http_server_route(ctx->http, "GET", "/v1/trace/history", h_trace_history, ctx);
     http_server_route(ctx->http, "GET", "/v1/trace", h_trace, ctx);

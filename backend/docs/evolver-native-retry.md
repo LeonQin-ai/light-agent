@@ -12,9 +12,13 @@
 
 `GET /v1/trace/history` 中的 `evolver.file_read.retry` span 表示首次原生读取失败并进入获准恢复。其 `status` 值为 `1`（恢复成功）或 `-1`（恢复失败）。每个 span 附有既有的任务 ID 和 span ID，可供采集器去重。该 span 仅记录状态与时间。
 
+桌面端「进化记录」通过 Light Agent 自己的 `GET /v1/evolution/overview` 展示当前策略、最近一次变更和每日评估。若只需查看进化进度，在启动 Light Agent 运行时前设置 `LIGHT_AGENT_EVOLVER_STATUS_URL=http://127.0.0.1:8085`。未设置时沿用原生重试地址。桌面端的读取沿用现有 Light Agent API 认证，Evolver 只接收只读查询。只有实际重试成功且任务完成，当前任务或历史记录才会显示文件读取恢复。
+
 Windows 回归使用真实文件字节锁和受控策略响应。编译单元测试后二进制可单独运行此用例。
 
 ```powershell
 ./build.ps1 test
 ./build/light-agent-test.exe --evolver-native-retry
 ```
+
+`python tests/test_evolution_overview_e2e.py` 验证桌面只读桥接和历史记录，运行前先构建 Light Agent。

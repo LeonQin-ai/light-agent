@@ -7,6 +7,7 @@
  * src/os/http_dispatch.c binds it at first use. */
 #include "os/platform.h"
 #include "infra/util.h"
+#include "infra/evolver_status.h"
 #include "os/os_time.h"
 
 #include <stdlib.h>
@@ -182,7 +183,8 @@ static http_response *do_request(const char *method, const char *base_url, const
     int video_api = !strcmp(fpath, "/api/v1/services/aigc/video-generation/video-synthesis") ||
         !strncmp(fpath, "/api/v1/tasks/", sizeof "/api/v1/tasks/" - 1) ||
         strstr(fpath, "/contents/generations/tasks") != NULL;
-    int local_retry_decision = !strcmp(host, "127.0.0.1") && !strcmp(fpath, "/v1/capabilities/retry-eligibility");
+    int local_evolver = !strcmp(host, "127.0.0.1") &&
+        (!strcmp(fpath, EVOLVER_RETRY_PATH) || !strcmp(fpath, EVOLVER_OVERVIEW_PATH));
     DWORD no_redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
 
     /* Response headers have a separate WinHTTP timeout (90s by default).
@@ -190,7 +192,7 @@ static http_response *do_request(const char *method, const char *base_url, const
      * bound ReceiveResponse on every Windows version. */
     if (!WinHttpSetTimeouts(hReq, to, to, to, to) ||
         !WinHttpSetOption(hReq, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &to, sizeof to) ||
-        ((video_media || video_api || local_retry_decision) &&
+        ((video_media || video_api || local_evolver) &&
          !WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &no_redirects, sizeof no_redirects))) {
         record_winhttp_error("set timeout", GetLastError());
         close_request(&guard,hReq);

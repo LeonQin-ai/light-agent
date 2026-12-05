@@ -137,6 +137,23 @@ int trace_count(trace *t) {
     return n;
 }
 
+int trace_task_succeeded(trace *t, int64_t task_id, const char *name) {
+    if (!t || task_id < 0 || !name)
+        return 0;
+    int found = 0;
+    mutex_lock(&t->mtx);
+    for (size_t i = 0; i < t->count; ++i) {
+        trace_span *span = &t->spans[i];
+        if (span->task_id == task_id && span->end_ms && span->status == 1 && span->name &&
+            strcmp(span->name, name) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    mutex_unlock(&t->mtx);
+    return found;
+}
+
 void trace_clear(trace *t) {
     if (!t)
         return;

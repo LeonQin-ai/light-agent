@@ -37,6 +37,8 @@ void trace_end(trace *t, int64_t id, int status);
 void trace_command_details(trace *t, int64_t id, const char *command, const char *result);
 
 int trace_count(trace *t);
+/* Whether a named span for this task closed successfully. */
+int trace_task_succeeded(trace *t, int64_t task_id, const char *name);
 /* JSON array of spans {id,name,start_ms,end_ms,duration_ms,status} (caller frees). */
 char *trace_json(trace *t);
 /* task_id < 0 returns every span; otherwise only the matching task. */

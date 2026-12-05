@@ -381,6 +381,39 @@
   .side-foot{padding:12px 14px; border-top:1px solid var(--border);display:grid;gap:8px}
   .appearance-entry{width:100%;display:flex;align-items:center;gap:9px;padding:9px 10px;border:1px solid transparent;border-radius:9px;background:transparent;color:var(--muted);font-size:12.5px;text-align:left}
   .appearance-entry:hover{background:var(--nav-hover);color:var(--fg)}
+  #nav-evolution{color:var(--fg)}
+  #nav-evolution svg{flex:none;color:var(--accent)}
+  #nav-evolution[aria-current=true]{background:var(--nav-on);border-color:var(--border)}
+  #nav-evolution:focus-visible,.chat-evolution-note button:focus-visible,.chat-evolution-proof:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .evolution-badge{margin-inline-start:auto;font-size:11px;white-space:nowrap;color:var(--muted)}
+  .evolution-badge[data-unread=true]{padding:2px 7px;border-radius:10px;background:var(--accent-soft);color:var(--fg);font-weight:650}
+  .evolution-view{width:min(100%,920px)}
+  .evolution-view .card{padding:clamp(16px,3vw,24px)}
+  .evolution-view h2{font-size:16px}
+  .evolution-heading,.evolution-panel-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+  .evolution-heading{margin-bottom:18px}
+  .evolution-heading h1,.evolution-view p{margin:0}
+  .evolution-heading h1{font-size:24px;font-weight:700}
+  .evolution-panel-head p,.evolution-caption{font-size:13px;color:var(--muted);line-height:1.65}
+  .evolution-status{padding:3px 9px;border-radius:12px;background:var(--accent-soft);font-size:12px;white-space:nowrap}
+  .evolution-change{border-top:3px solid var(--accent)}
+  .evolution-delta{display:flex;align-items:center;gap:clamp(12px,4vw,32px);margin:18px 0 14px}
+  .evolution-delta dl{margin:0}
+  .evolution-delta dt,.evolution-metrics dt{font-size:12px;color:var(--muted)}
+  .evolution-delta dd,.evolution-metrics dd{margin:3px 0 0;font-weight:700;font-variant-numeric:tabular-nums}
+  .evolution-delta dd{font-size:30px;line-height:1.2}
+  .evolution-delta .current dd{color:var(--accent)}
+  .evolution-arrow{color:var(--muted);font-size:22px}
+  .evolution-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px;margin:16px 0 10px}
+  .evolution-metrics div{border:1px solid var(--border);border-radius:10px;padding:10px 12px}
+  .evolution-metrics dd{font-size:21px}
+  .evolution-daily{display:grid;gap:10px}
+  .evolution-daily progress{width:100%;height:8px;accent-color:var(--accent)}
+  .chat-evolution-note{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;padding:8px 12px;margin-bottom:8px;border:1px solid var(--border);border-radius:9px;background:var(--accent-soft);font-size:13px}
+  .chat-evolution-note[hidden]{display:none}
+  .chat-evolution-note button,.chat-evolution-proof{border:0;background:transparent;color:var(--fg);font-size:12px;font-weight:650;text-decoration:underline;text-underline-offset:3px;padding:3px 0}
+  .chat-evolution-proof{display:inline-flex;width:fit-content;align-items:center;gap:6px;margin:6px 0;color:var(--muted)}
+  .chat-evolution-proof:hover,.chat-evolution-note button:hover{color:var(--accent)}
   .conn{display:flex; align-items:center; gap:8px; font-size:12px; color:var(--muted)}
   .dot{width:8px; height:8px; border-radius:50%; display:inline-block; flex-shrink:0}
   .dot.ok{background:var(--ok)}
@@ -655,6 +688,8 @@
 
   @media (max-width:899px){
     #navToggle{display:grid}
+    body.desktop-shell .top{display:flex}
+    body.desktop-shell .topright{display:none}
     aside{position:fixed; left:0; top:0; bottom:0; transform:translateX(-100%)}
     aside.open{transform:translateX(0); box-shadow:var(--shadow)}
     .backdrop.on{display:block}
@@ -1100,6 +1135,10 @@
     <div id="side-recent"></div>
   </nav>
   <div class="side-foot">
+    <button class="appearance-entry" id="nav-evolution" type="button" data-p="evolution">
+      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 18h16M5 14l5-5 4 4 5-6M15 7h4v4"/></svg>
+      <span>进化记录</span><span class="evolution-badge" id="evolution-badge" aria-live="polite"></span>
+    </button>
     <label for="sidebar-theme" style="display:flex;align-items:center;gap:10px;padding:6px 10px;color:var(--fg);font-size:13px">切换主题
       <select id="sidebar-theme" aria-label="切换主题" onchange="applyTheme(this.value)" style="flex:1;min-width:0;padding:6px">
         <option value="dark">深色</option><option value="light">浅色</option>
@@ -1189,7 +1228,7 @@ if(new URLSearchParams(location.search).has('desktop')) document.body.classList.
 
 let apiToken = '';
 let apiAuthAttempt = 0;
-async function apiFetch(path, options) {
+async function apiFetch(path, {promptOnUnauthorized = true, ...options}) {
   const url = new URL(path, location.href);
   if (url.origin !== location.origin) throw new Error('API 请求必须使用当前站点');
   const sentToken = apiToken;
@@ -1200,7 +1239,7 @@ async function apiFetch(path, options) {
     return fetch(url, {...options, headers, redirect: 'error'});
   };
   const response = await send(sentToken);
-  if (response.status !== 401) return response;
+  if (response.status !== 401 || !promptOnUnauthorized) return response;
   if (apiAuthAttempt === sentAttempt && !options.signal?.aborted) {
     apiAuthAttempt++;
     apiToken = (window.prompt('请输入服务端配置的 auth.key', '') || '').trim();
@@ -1208,11 +1247,11 @@ async function apiFetch(path, options) {
   return apiToken ? send(apiToken) : response;
 }
 
-async function call(method, path, body, timeoutMs = 20000) {
+async function call(method, path, body, timeoutMs = 20000, {promptOnUnauthorized = true} = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1, Math.min(300000, Number(timeoutMs) || 20000)));
   try {
-    const r = await apiFetch(path, {method, signal: controller.signal, headers:{'Content-Type':'application/json'}, body: body ? JSON.stringify(body) : undefined});
+    const r = await apiFetch(path, {method, signal: controller.signal, headers:{'Content-Type':'application/json'}, body: body ? JSON.stringify(body) : undefined, promptOnUnauthorized});
     const text = await r.text();
     let obj; try { obj = JSON.parse(text); } catch { obj = {raw: text}; }
     return {status: r.status, obj, text};
@@ -1433,8 +1472,21 @@ panels.dashboard = `
     <pre id="dash-out">加载中…</pre>
   </div>`;
 
+panels.evolution = `
+  <section class="evolution-view" aria-labelledby="evolution-title">
+    <div class="evolution-heading">
+      <h1 id="evolution-title" tabindex="-1">进化记录</h1>
+      <button type="button" class="sec sm" id="evolution-refresh" onclick="loadEvolution(true)">刷新</button>
+    </div>
+    <div id="evolution-details" aria-busy="true"></div>
+  </section>`;
+
 panels.chat = `
   <div class="chat-wrap" id="chat-wrap">
+    <div class="chat-evolution-note" id="chat-evolution-note" hidden>
+      <span id="chat-evolution-label"></span>
+      <button type="button" onclick="openEvolution()">查看变化</button>
+    </div>
     <div id="chat-hero">
       <div class="hero-title">今天有什么计划？</div>
       <div class="hero-subs">
@@ -2544,6 +2596,7 @@ async function load(panel){
   if(panel === 'snapshots') return loadSnapshots();
   if(panel === 'trace') return loadTrace();
   if(panel === 'chat') return loadChat();
+  if(panel === 'evolution') return loadEvolution(true);
   if(panel === 'cron') return loadCron();
   if(panel === 'policy') return loadPolicy();
   if(panel === 'flow') return (loadFlow(), loadFlowTasks());
@@ -2553,6 +2606,121 @@ async function load(panel){
     return;
   }
   return loadFetcher(panel);
+}
+
+const EVOLUTION_SEEN_KEY = 'light-agent-evolution-seen';
+let evolutionOverview = null;
+let evolutionRequest = null;
+let evolutionSeen = '';
+try { evolutionSeen = localStorage.getItem(EVOLUTION_SEEN_KEY) || ''; } catch {}
+
+function evolutionChangeKey(overview){
+  const change = overview?.last_change;
+  if(!change || change.action === 'resume') return '';
+  return JSON.stringify([overview.strategy.generation, overview.strategy.revision, change.at]);
+}
+
+function evolutionTime(value){
+  if(!value) return '';
+  const time = new Date(value);
+  return Number.isFinite(time.getTime())
+    ? new Intl.DateTimeFormat('zh-CN', {dateStyle:'short', timeStyle:'short'}).format(time) : '';
+}
+
+function evolutionChangeDetails(strategy, change){
+  const heading = change?.action === 'rollback' ? '最近一次回滚' : change?.action === 'promote' ? '最近一次进化' : '当前学习策略';
+  const comparison = change && change.from_min_failures !== change.to_min_failures;
+  const before = comparison ? `<dl><dt>更新前</dt><dd>${esc(change.from_min_failures)} 次</dd></dl>` : '';
+  const arrow = comparison ? '<span class="evolution-arrow" aria-hidden="true">→</span>' : '';
+  const triggers = {daily:'每日自动评估',manual:'手动运行',event:'事件触发'};
+  const when = [change && triggers[change.trigger], evolutionTime(change?.at)].filter(Boolean).join(' · ');
+  const evidence = change?.action === 'promote' ? `<dl class="evolution-metrics">
+    <div><dt>审核样本</dt><dd>${esc(change.audit_samples)} 个</dd></div>
+    <div><dt>评估净得分变化</dt><dd>${change.net_recovery_gain > 0 ? '+' : ''}${esc(change.net_recovery_gain)}</dd></div>
+    <div><dt>丢失的可恢复案例</dt><dd>${esc(change.lost_recoveries)} 个</dd></div>
+  </dl>` : '';
+  const status = strategy.frozen ? '策略更新已暂停' : `生效版本 ${strategy.revision}`;
+  return `<section class="card evolution-change" aria-labelledby="evolution-change-title">
+    <div class="evolution-panel-head"><div><h2 id="evolution-change-title">${heading}</h2>${when ? `<p>${esc(when)}</p>` : ''}</div><span class="evolution-status">${esc(status)}</span></div>
+    <div class="evolution-delta">${before}${arrow}<dl class="current"><dt>现在 · 启动改进所需失败次数</dt><dd>${esc(strategy.min_failures)} 次</dd></dl></div>
+    <p class="evolution-caption">同类失败累计 ${esc(strategy.min_failures)} 次后，系统才会为这类问题研究改进方案。</p>${evidence}
+  </section>`;
+}
+
+function evolutionDailyDetails(daily){
+  if(!daily) return '<section class="card"><h2>每日自动评估</h2><p class="evolution-caption">还没有每日评估记录。</p></section>';
+  const outcomes = {pending:'进行中',promoted:'已采用新策略',unchanged:'沿用当前策略',insufficient_fresh_evidence:'新样本不足，沿用当前策略',frozen:'策略更新已暂停',stale_baseline:'评估期间策略已变更',rejected:'候选方案未通过评估',cancelled:'已取消'};
+  const holdout = daily.holdout?.observed > 0 ? `<p class="evolution-caption">历史回放：${esc(daily.holdout.recovered)} / ${esc(daily.holdout.observed)} 条同类失败可恢复。</p>` : '';
+  const times = [evolutionTime(daily.started_at), evolutionTime(daily.finished_at)].filter(Boolean).join(' → ');
+  const steps = daily.stages_total > 0 ? `<progress value="${esc(daily.stages_completed)}" max="${esc(daily.stages_total)}" aria-label="每日评估已完成阶段"></progress>
+    <p class="evolution-caption">已完成 ${esc(daily.stages_completed)} / ${esc(daily.stages_total)} 个阶段</p>` : '';
+  return `<section class="card evolution-daily" aria-labelledby="evolution-daily-title">
+    <div class="evolution-panel-head"><div><h2 id="evolution-daily-title">每日自动评估</h2><p>${esc(times || daily.date)}</p></div></div>
+    <p>${outcomes[daily.outcome] || (daily.state === 'completed' ? '评估已完成' : '等待评估')}</p>${steps}${holdout}
+  </section>`;
+}
+
+function renderEvolution(){
+  const overview = evolutionOverview;
+  const connection = overview?.connection;
+  const connected = connection === 'connected';
+  const change = connected ? overview.last_change : null;
+  const key = evolutionChangeKey(connected ? overview : null);
+  if(key && key !== evolutionSeen && current === 'evolution'){
+    evolutionSeen = key;
+    try { localStorage.setItem(EVOLUTION_SEEN_KEY, key); } catch {}
+  }
+  const unread = !!key && key !== evolutionSeen;
+  const badge = $('evolution-badge');
+  const badgeLabel = unread ? '有更新' : !connected ?
+    ({unconfigured:'未连接',unsupported:'不可用',unavailable:'暂时离线',unauthorized:'无权限'}[connection] || '') :
+    overview.latest_daily?.state === 'pending' ? '评估中' : '';
+  if(badge.textContent !== badgeLabel) badge.textContent = badgeLabel;
+  badge.dataset.unread = String(unread);
+  const note = $('chat-evolution-note');
+  if(note){
+    note.hidden = !unread;
+    $('chat-evolution-label').textContent = !unread ? '' :
+      change.action === 'rollback' ? '学习策略已回滚' : '学习策略已更新 · ' +
+      `同类失败累计 ${overview.strategy.min_failures} 次后开始寻找改进`;
+  }
+  const box = $('evolution-details');
+  if(!box) return;
+  box.setAttribute('aria-busy', String(!overview));
+  const modelKey = JSON.stringify(overview);
+  if(box.dataset.snapshot === modelKey) return;
+  box.dataset.snapshot = modelKey;
+  if(!connected){
+    const status = {unconfigured:'此 Light Agent 尚未连接进化服务。',unsupported:'当前 Light Agent 运行时不支持进化记录。',unavailable:'暂时无法读取进化记录，请稍后刷新。',unauthorized:'无权读取进化记录，请检查 Light Agent 连接权限。'};
+    box.innerHTML = `<div class="card evolution-caption" role="status">${status[connection] || '正在加载进化记录…'}</div>`;
+    return;
+  }
+  const retry = overview.runtime_retry?.active ? '此 Light Agent 已启用文件读取自动重试。重试成功的任务会在回答下方标记。' : '此 Light Agent 尚未启用文件读取自动重试。';
+  box.innerHTML = evolutionChangeDetails(overview.strategy, change) + evolutionDailyDetails(overview.latest_daily) +
+    `<section class="card"><h2>实际任务中的变化</h2><p class="evolution-caption">${retry}</p></section>`;
+}
+
+function loadEvolution(promptOnUnauthorized = false){
+  renderEvolution();
+  if(evolutionRequest) return evolutionRequest;
+  const refresh = $('evolution-refresh');
+  if(refresh) refresh.disabled = true;
+  evolutionRequest = call('GET', '/v1/evolution/overview', null, 8000, {promptOnUnauthorized}).then(result => {
+    const {status, obj} = result;
+    if(status === 200 && obj?.connection === 'connected' && obj.schema === 1 && obj.strategy){
+      evolutionOverview = obj;
+    }else{
+      evolutionOverview = {connection: status === 404 || status === 405 ? 'unsupported' :
+        status === 401 || status === 403 ? 'unauthorized' :
+        status === 200 && obj?.connection === 'unconfigured' ? 'unconfigured' : 'unavailable'};
+    }
+    renderEvolution();
+  }).finally(() => {
+    evolutionRequest = null;
+    const button = $('evolution-refresh');
+    if(button) button.disabled = false;
+  });
+  return evolutionRequest;
 }
 
 let MEMORY_SUMMARY_TIMER=null, MEMORY_SUMMARY_FETCHING=false, MEMORY_SUMMARY_ACTION=false;
@@ -5740,7 +5908,7 @@ function chatHistoryEntries(turns, runs){
     const stage = ({DONE:'completed',FAILED:'failed',CANCELLED:'cancelled',TIMEOUT:'timed_out',
       INTERRUPTED:'interrupted',RUNNING:'interrupted',QUEUED:'interrupted'})[run?.status] || 'failed';
     messages.push({role:'bot',text:row.a,pending:false,el:null,timestamp_ms:run?.ts || 0,
-      ...(run ? {taskId:run.id,progress:{...last,stage},progressEvents:trace} : {})});
+      ...(run ? {taskId:run.id,progress:{...last,stage,evolution:run.evolution},progressEvents:trace} : {})});
   }
   return messages;
 }
@@ -7409,7 +7577,7 @@ async function testForm(){
 
 /* ================= 导航 ================= */
 
-const TITLES = {dashboard:'Dashboard', chat:'对话', cron:'定时任务', agents:'多 Agent & Flow', policy:'策略', flow:'Flow', models:'Models', mcp:'MCP', skills:'Skills', plugins:'Plugins', im:'IM', memory:'Memory', snapshots:'Execution', trace:'Monitor', cluster:'Cluster', metrics:'Metrics'};
+const TITLES = {dashboard:'Dashboard', chat:'对话', evolution:'进化记录', cron:'定时任务', agents:'多 Agent & Flow', policy:'策略', flow:'Flow', models:'Models', mcp:'MCP', skills:'Skills', plugins:'Plugins', im:'IM', memory:'Memory', snapshots:'Execution', trace:'Monitor', cluster:'Cluster', metrics:'Metrics'};
 let current = 'dashboard';
 
 function switchPanel(p){
@@ -7417,7 +7585,7 @@ function switchPanel(p){
   if((current === 'flow' || current === 'agents') && p !== 'agents' && p !== 'flow') flowSaveState();
   current = p;
   /* 分组折叠只由用户点击分组头控制（2026-09-18：切面板不再自动收起） */
-  document.querySelectorAll('#nav button').forEach(b => {
+  document.querySelectorAll('#nav button, #nav-evolution').forEach(b => {
     const on = b.dataset.p === p;
     b.classList.toggle('on', on);
     if(on) b.setAttribute('aria-current', 'true'); else b.removeAttribute('aria-current');
@@ -7426,11 +7594,18 @@ function switchPanel(p){
   const content = $('content');
   content.classList.toggle('chat-content', p === 'chat');
   content.innerHTML = panels[p];
+  if(p === 'chat') renderEvolution();
   if(p === 'skills' || p === 'plugins') enhanceMarketAdvanced(content);
   load(p);
   if(p === 'flow' || p === 'agents'){flowRestoreState();void workspaceLoad();}
   if(window.innerWidth < 900) toggleSidebar(false);
 }
+
+function openEvolution(){
+  switchPanel('evolution');
+  $('evolution-title')?.focus();
+}
+$('nav-evolution').addEventListener('click', openEvolution);
 
 document.querySelectorAll('#nav button').forEach(b => {
   b.addEventListener('click', () => {
@@ -7976,6 +8151,14 @@ function renderChatEntry(entry){
     chatAppendCopy(el, () => entry.text);
   }
   if(inlineMeta)el.append(inlineMeta);
+  if(!entry.pending && p?.stage === 'completed' && p.evolution?.file_read_recovered === true){
+    const proof = document.createElement('button');
+    proof.type = 'button';
+    proof.className = 'chat-evolution-proof';
+    proof.textContent = '本次任务自动重试后成功读取文件';
+    proof.addEventListener('click', openEvolution);
+    el.append(proof);
+  }
   chatRenderTimestamp(entry);
   if(merged.size){
     entry.images=[...merged.values()];
@@ -8073,6 +8256,7 @@ async function chatPollTask(session,id,entry){
           const output = archived.output || (stage === 'interrupted'
             ? '任务已离开当前执行器，运行状态无法确认。会话记录已保留，可点击“恢复”继续。'
             : STAGE_LABELS[stage]);
+          if(archived.evolution) entry.progress = {...entry.progress,evolution:archived.evolution};
           chatFinish(session,id,entry,output,stage);
           CHAT_HISTORY_READY.delete(session);
           if(CHAT_SESSION === session) void chatLoadHistory(true);
@@ -8338,6 +8522,8 @@ setInterval(pingServer, 8000);
 setInterval(() => { for(const {entry} of CHAT_ENTRIES.values()) if(entry.pending) chatProgressClock(entry); }, 1000);
 setInterval(() => { if(current === 'trace' && !document.hidden) loadTrace(); }, 3000);
 setInterval(() => { if((current === 'agents' || current === 'flow') && !document.hidden) refreshFlowTaskProgress(); }, 2000);
+setInterval(() => { if(!document.hidden) loadEvolution(); }, 10000);
+document.addEventListener('visibilitychange', () => { if(!document.hidden) loadEvolution(); });
 
 /* ================= 初始化 ================= */
 /* ChatGPT 风格：对话是默认首页 */
@@ -8345,6 +8531,7 @@ switchPanel('chat');
 const imInput = $('im-input');
 if(imInput) imInput.addEventListener('keydown', e => { if(e.key === 'Enter') imSend(); });
 pingServer();
+loadEvolution();
 wsConnect();
 </script>
 </body>

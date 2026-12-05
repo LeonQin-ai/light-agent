@@ -10833,6 +10833,8 @@ static void test_evolver_native_retry(void) {
     tool_result *result = tool_execute(registry, "file_read", args, &ctx);
     CHECK(result && result->ok && retry_fixture.queries == 0);
     tool_result_free(result);
+    CHECK(trace_task_succeeded(ctx.trace, ctx.trace_task_id, "evolver.file_read.retry"));
+    CHECK(!trace_task_succeeded(ctx.trace, ctx.trace_task_id + 1, "evolver.file_read.retry"));
     char *record = trace_json_task(ctx.trace, ctx.trace_task_id);
     cJSON *spans = cJSON_Parse(record);
     CHECK(cJSON_GetArraySize(spans) == 2);
