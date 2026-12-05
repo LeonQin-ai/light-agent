@@ -83,7 +83,10 @@ class DesktopEvolutionTest(unittest.TestCase):
                     "stages_completed": 11, "stages_total": 11, "outcome": "promoted",
                     "holdout": {"category": "tool", "observed": 4, "recovered": 4, "private": "secret"},
                 },
-                "runtime_retry": {"active": True, "private": "secret"},
+                "runtime_retry": {"active": True, "private": "secret", "rollout": {
+                    "source": "automatic_daily", "at": "2026-12-05T11:20:04Z", "run_id": 25,
+                    "observed": 4, "recovered": 4, "private": "secret",
+                }},
                 "private": "secret",
             }
             with upstream(source) as (origin, seen, response):
@@ -100,6 +103,7 @@ class DesktopEvolutionTest(unittest.TestCase):
                     self.assertEqual(overview["last_change"]["audit_samples"], 12)
                     self.assertEqual(overview["latest_daily"]["holdout"], {"category": "tool", "observed": 4, "recovered": 4})
                     self.assertFalse(overview["runtime_retry"]["active"])
+                    self.assertIsNone(overview["runtime_retry"]["rollout"])
                     self.assertNotIn("private", json.dumps(overview))
                     self.assertEqual(seen, [(PATH, None)])
                     response["redirect"] = True
@@ -107,7 +111,16 @@ class DesktopEvolutionTest(unittest.TestCase):
                     self.assertEqual(seen, [(PATH, None), (PATH, None)])
                     response.pop("redirect")
                 with daemon(state, retry=origin) as port:
-                    self.assertTrue(call(port, PATH)[1]["runtime_retry"]["active"])
+                    code, connected = call(port, PATH)
+                    self.assertEqual(code, 200)
+                    self.assertEqual(connected.get("connection"), "connected", connected)
+                    retry = connected["runtime_retry"]
+                    self.assertEqual(retry, {"active": True, "rollout": {
+                        "source": "automatic_daily", "at": "2026-12-05T11:20:04Z", "run_id": 25,
+                        "observed": 4, "recovered": 4,
+                    }})
+                    response["body"] = dict(source, runtime_retry={"active": True})
+                    self.assertEqual(call(port, PATH)[1]["runtime_retry"], {"active": True, "rollout": None})
                     response["body"] = dict(source, last_change=None, latest_daily=None)
                     empty = call(port, PATH)[1]
                     self.assertIsNone(empty["last_change"])

@@ -105,6 +105,32 @@ static int copy_section(cJSON *out, const cJSON *in, const char *name, int optio
     return copy_fields(cJSON_AddObjectToObject(out, name), section, fields, count);
 }
 
+static int copy_runtime_retry(cJSON *out, const cJSON *in, int runtime_configured) {
+    static const field rollout_fields[] = {
+        {"source", FIELD_ENUM, "automatic_daily|operator"}, {"at", FIELD_TIME, NULL},
+        {"run_id", FIELD_INTEGER, NULL}, {"observed", FIELD_INTEGER, NULL},
+        {"recovered", FIELD_INTEGER, NULL},
+    };
+    const cJSON *active = cJSON_GetObjectItemCaseSensitive(in, "active");
+    if (!out || !cJSON_IsBool(active))
+        return 0;
+    int enabled = runtime_configured && cJSON_IsTrue(active);
+    if (!cJSON_AddBoolToObject(out, "active", enabled))
+        return 0;
+    const cJSON *rollout = cJSON_GetObjectItemCaseSensitive(in, "rollout");
+    if (enabled && cJSON_IsObject(rollout)) {
+        cJSON *copy = cJSON_CreateObject();
+        if (copy_fields(copy, rollout, rollout_fields, sizeof rollout_fields / sizeof *rollout_fields) &&
+            cJSON_GetObjectItemCaseSensitive(copy, "run_id")->valuedouble > 0 &&
+            cJSON_GetObjectItemCaseSensitive(copy, "recovered")->valuedouble <=
+            cJSON_GetObjectItemCaseSensitive(copy, "observed")->valuedouble &&
+            cJSON_AddItemToObject(out, "rollout", copy))
+            return 1;
+        cJSON_Delete(copy);
+    }
+    return cJSON_AddNullToObject(out, "rollout") != NULL;
+}
+
 static char *safe_overview(const cJSON *source, int runtime_configured) {
     static const field strategy[] = {
         {"revision", FIELD_INTEGER, NULL}, {"generation", FIELD_INTEGER, NULL},
@@ -135,7 +161,6 @@ static char *safe_overview(const cJSON *source, int runtime_configured) {
     cJSON *result = cJSON_CreateObject();
     const cJSON *daily_source = cJSON_GetObjectItemCaseSensitive(source, "latest_daily");
     const cJSON *retry_source = cJSON_GetObjectItemCaseSensitive(source, "runtime_retry");
-    const cJSON *active = cJSON_GetObjectItemCaseSensitive(retry_source, "active");
     if (result && cJSON_AddStringToObject(result, "connection", "connected") &&
         cJSON_AddNumberToObject(result, "schema", 1) &&
         copy_section(result, source, "strategy", 0, strategy, sizeof strategy / sizeof *strategy) &&
@@ -144,11 +169,8 @@ static char *safe_overview(const cJSON *source, int runtime_configured) {
         (cJSON_IsNull(daily_source) ||
          copy_section(cJSON_GetObjectItemCaseSensitive(result, "latest_daily"), daily_source,
                       "holdout", 1, evidence, sizeof evidence / sizeof *evidence)) &&
-        cJSON_IsBool(active)) {
-        cJSON *retry = cJSON_AddObjectToObject(result, "runtime_retry");
-        if (retry && cJSON_AddBoolToObject(retry, "active", runtime_configured && cJSON_IsTrue(active)))
-            text = cJSON_PrintUnformatted(result);
-    }
+        copy_runtime_retry(cJSON_AddObjectToObject(result, "runtime_retry"), retry_source, runtime_configured))
+        text = cJSON_PrintUnformatted(result);
     cJSON_Delete(result);
     return text;
 }

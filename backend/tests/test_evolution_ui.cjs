@@ -54,11 +54,20 @@ const path = require('node:path');
     await page.waitForFunction(() => CHAT_HISTORY_READY.has(CHAT_SESSION));
     assert.equal(await note.isVisible(),false);
 
+    const rollout = {source:'automatic_daily',at:'2026-12-05T11:20:04Z',run_id:1,observed:4,recovered:4};
+    overview = {...overview,runtime_retry:{active:true,rollout}};
+    await note.getByText('文件读取自动重试已开启',{exact:true}).waitFor({timeout:14000});
+    await note.getByRole('button',{name:'查看变化'}).click();
+    await details.getByText('每日评估自动启用',{exact:false}).waitFor();
+    assert.match(await details.locator('.evolution-runtime').textContent(),/4 \/ 4 个同类失败样本恢复成功/);
+    assert.equal(await badge.textContent(),'');
+    await page.locator('#nav-newchat').click();
+
     overview = {connection:'connected',schema:1,
       strategy:{revision:1,generation:1,min_failures:3,frozen:false},
       last_change:{action:'promote',from_min_failures:2,to_min_failures:3,at:'2026-12-05T11:20:03Z',trigger:'daily',audit_samples:12,net_recovery_gain:12,lost_recoveries:0},
       latest_daily:{id:1,date:'2026-12-05',state:'completed',started_at:'2026-12-05T11:20:00Z',finished_at:'2026-12-05T11:20:04Z',stages_completed:11,stages_total:11,outcome:'promoted',holdout:{category:'tool',observed:4,recovered:4}},
-      runtime_retry:{active:true}};
+      runtime_retry:{active:true,rollout}};
     await page.locator('#chat-input').fill(input);
     await page.getByText('有更新',{exact:true}).waitFor({timeout:14000});
     await note.waitFor();
@@ -68,7 +77,7 @@ const path = require('node:path');
     await proof.waitFor();
     assert.equal(await page.locator('.chat-answer').last().textContent(),output);
     await proof.click();
-    await page.getByText('最近一次进化',{exact:true}).waitFor();
+    await page.getByText('学习策略最近一次更新',{exact:true}).waitFor();
     assert.equal(await badge.textContent(),'');
     assert.deepEqual(await details.locator('.evolution-delta dd').allTextContents(),['2 次','3 次']);
     assert.deepEqual(await details.locator('.evolution-metrics dd').allTextContents(),['12 个','+12','0 个']);
