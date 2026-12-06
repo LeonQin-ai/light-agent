@@ -780,7 +780,8 @@ static http_stream *http_stream_open_impl(const char *base_url, const char *meth
                                       const char *content_type, strmap *extra_headers, int timeout_ms) {
     const char *transport=getenv("COA_HTTP_STREAM_TRANSPORT");
     int local_evolver = path && !strncmp(base_url, "http://127.0.0.1:", sizeof "http://127.0.0.1:" - 1) &&
-        (!strcmp(path, EVOLVER_RETRY_PATH) || !strcmp(path, EVOLVER_OVERVIEW_PATH));
+        (!strcmp(path, EVOLVER_RETRY_PATH) || !strcmp(path, EVOLVER_OVERVIEW_PATH) ||
+         !strcmp(path, EVOLVER_WORKFLOW_PATH));
     if (!local_evolver && (strncmp(base_url, "https://", 8) == 0 || (transport && !strcmp(transport,"curl"))))
         return curl_open(base_url, method, path, body, content_type, extra_headers, timeout_ms, NULL,1);
     return http_open(base_url, method, path, body, content_type, extra_headers, timeout_ms);

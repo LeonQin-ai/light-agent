@@ -184,7 +184,8 @@ static http_response *do_request(const char *method, const char *base_url, const
         !strncmp(fpath, "/api/v1/tasks/", sizeof "/api/v1/tasks/" - 1) ||
         strstr(fpath, "/contents/generations/tasks") != NULL;
     int local_evolver = !strcmp(host, "127.0.0.1") &&
-        (!strcmp(fpath, EVOLVER_RETRY_PATH) || !strcmp(fpath, EVOLVER_OVERVIEW_PATH));
+        (!strcmp(fpath, EVOLVER_RETRY_PATH) || !strcmp(fpath, EVOLVER_OVERVIEW_PATH) ||
+         !strcmp(fpath, EVOLVER_WORKFLOW_PATH));
     DWORD no_redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
 
     /* Response headers have a separate WinHTTP timeout (90s by default).

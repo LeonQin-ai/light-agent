@@ -22,6 +22,11 @@ const char *evolver_retry_service(void) {
     return loopback_port(base) ? base : NULL;
 }
 
+const char *evolver_workflow_service(void) {
+    const char *base = getenv("LIGHT_AGENT_EVOLVER_WORKFLOW_URL");
+    return loopback_port(base) ? base : NULL;
+}
+
 static int match_pattern(const char *text, const char *pattern) {
     for (; *pattern; ++pattern, ++text) {
         if (*pattern == '#' ? *text < '0' || *text > '9' : *text != *pattern)
@@ -58,7 +63,7 @@ static int member(const char *text, const char *values) {
 }
 
 typedef enum { FIELD_INTEGER, FIELD_SIGNED_INTEGER, FIELD_BOOLEAN, FIELD_ENUM,
-               FIELD_DATE, FIELD_TIME, FIELD_OPTIONAL_TIME } field_kind;
+               FIELD_DATE, FIELD_TIME, FIELD_OPTIONAL_TIME, FIELD_WORKFLOW_NAME } field_kind;
 typedef struct { const char *name; field_kind kind; const char *values; } field;
 
 static int copy_fields(cJSON *out, const cJSON *in, const field *fields, size_t count) {
@@ -81,6 +86,9 @@ static int copy_fields(cJSON *out, const cJSON *in, const field *fields, size_t 
             const char *str = value->valuestring;
             if (spec->kind == FIELD_ENUM)
                 valid = member(str, spec->values);
+            else if (spec->kind == FIELD_WORKFLOW_NAME)
+                valid = *str >= 'a' && *str <= 'z' && strlen(str) <= 48 &&
+                        strspn(str, "abcdefghijklmnopqrstuvwxyz0123456789_-") == strlen(str);
             else if (spec->kind == FIELD_DATE)
                 valid = strlen(str) == 10 && match_pattern(str, "####-##-##");
             else
@@ -131,7 +139,58 @@ static int copy_runtime_retry(cJSON *out, const cJSON *in, int runtime_configure
     return cJSON_AddNullToObject(out, "rollout") != NULL;
 }
 
-static char *safe_overview(const cJSON *source, int runtime_configured) {
+static int copy_workflow_profile(cJSON *out, const cJSON *in) {
+    static const field profile[] = {
+        {"name", FIELD_WORKFLOW_NAME, NULL}, {"active", FIELD_BOOLEAN, NULL},
+        {"generation", FIELD_INTEGER, NULL}, {"frozen", FIELD_BOOLEAN, NULL},
+    };
+    static const field event[] = {
+        {"action", FIELD_ENUM, "promoted|automatic_rollback|rollback|resume"}, {"at", FIELD_TIME, NULL},
+    };
+    static const field review[] = {
+        {"run_id", FIELD_INTEGER, NULL},
+        {"action", FIELD_ENUM, "awaiting_examples|unchanged|rejected|promoted|automatic_rollback|frozen"},
+        {"at", FIELD_TIME, NULL}, {"training_count", FIELD_INTEGER, NULL}, {"holdout_count", FIELD_INTEGER, NULL},
+        {"baseline_matches", FIELD_INTEGER, NULL}, {"challenger_matches", FIELD_INTEGER, NULL},
+    };
+    if (!copy_fields(out, in, profile, sizeof profile / sizeof *profile) ||
+        !copy_section(out, in, "event", 1, event, sizeof event / sizeof *event) ||
+        !copy_section(out, in, "review", 1, review, sizeof review / sizeof *review))
+        return 0;
+    const cJSON *summary = cJSON_GetObjectItemCaseSensitive(out, "review");
+    if (cJSON_IsNull(summary))
+        return 1;
+    double holdout = cJSON_GetObjectItemCaseSensitive(summary, "holdout_count")->valuedouble;
+    return cJSON_GetObjectItemCaseSensitive(summary, "run_id")->valuedouble > 0 && holdout <= 32 &&
+           cJSON_GetObjectItemCaseSensitive(summary, "training_count")->valuedouble <= 32 &&
+           cJSON_GetObjectItemCaseSensitive(summary, "baseline_matches")->valuedouble <= holdout &&
+           cJSON_GetObjectItemCaseSensitive(summary, "challenger_matches")->valuedouble <= holdout;
+}
+
+static int copy_workflows(cJSON *out, const cJSON *source, int workflow_configured) {
+    const cJSON *profiles = cJSON_GetObjectItemCaseSensitive(source, "learned_workflows");
+    if (workflow_configured && cJSON_IsArray(profiles) && cJSON_GetArraySize(profiles) <= 6) {
+        cJSON *list = cJSON_CreateArray();
+        if (!list)
+            return 0;
+        const cJSON *in;
+        cJSON_ArrayForEach(in, profiles) {
+            cJSON *copy = cJSON_CreateObject();
+            if (!copy_workflow_profile(copy, in) || !cJSON_AddItemToArray(list, copy)) {
+                cJSON_Delete(copy);
+                cJSON_Delete(list);
+                return cJSON_AddNullToObject(out, "learned_workflows") != NULL;
+            }
+        }
+        if (cJSON_AddItemToObject(out, "learned_workflows", list))
+            return 1;
+        cJSON_Delete(list);
+        return 0;
+    }
+    return cJSON_AddNullToObject(out, "learned_workflows") != NULL;
+}
+
+static char *safe_overview(const cJSON *source, int runtime_configured, int workflow_configured) {
     static const field strategy[] = {
         {"revision", FIELD_INTEGER, NULL}, {"generation", FIELD_INTEGER, NULL},
         {"min_failures", FIELD_INTEGER, NULL}, {"frozen", FIELD_BOOLEAN, NULL},
@@ -169,7 +228,8 @@ static char *safe_overview(const cJSON *source, int runtime_configured) {
         (cJSON_IsNull(daily_source) ||
          copy_section(cJSON_GetObjectItemCaseSensitive(result, "latest_daily"), daily_source,
                       "holdout", 1, evidence, sizeof evidence / sizeof *evidence)) &&
-        copy_runtime_retry(cJSON_AddObjectToObject(result, "runtime_retry"), retry_source, runtime_configured))
+        copy_runtime_retry(cJSON_AddObjectToObject(result, "runtime_retry"), retry_source, runtime_configured) &&
+        copy_workflows(result, source, workflow_configured))
         text = cJSON_PrintUnformatted(result);
     cJSON_Delete(result);
     return text;
@@ -178,8 +238,9 @@ static char *safe_overview(const cJSON *source, int runtime_configured) {
 char *evolver_overview_json(void) {
     const char *base = getenv("LIGHT_AGENT_EVOLVER_STATUS_URL");
     const char *retry = getenv("LIGHT_AGENT_EVOLVER_RETRY_URL");
+    const char *workflow = evolver_workflow_service();
     if (!base || !*base)
-        base = retry;
+        base = retry && *retry ? retry : workflow;
     if (!base || !*base)
         return xstrdup("{\"connection\":\"unconfigured\"}");
     unsigned port = loopback_port(base);
@@ -199,7 +260,7 @@ char *evolver_overview_json(void) {
             body[length] = '\0';
             if (read == 0 && length && !memchr(body, '\0', length) && !strstr(body, "\\u0000")) {
                 cJSON *source = cJSON_ParseWithLengthOpts(body, length + 1, NULL, 1);
-                result = safe_overview(source, port == loopback_port(retry));
+                result = safe_overview(source, port == loopback_port(retry), port == loopback_port(workflow));
                 cJSON_Delete(source);
             }
         }

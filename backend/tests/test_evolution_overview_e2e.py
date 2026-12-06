@@ -16,13 +16,14 @@ from test_evolver_lessons_e2e import BINARY, GENERAL_TOKEN, call, server
 PATH = "/v1/evolution/overview"
 STATUS_ENV = "LIGHT_AGENT_EVOLVER_STATUS_URL"
 RETRY_ENV = "LIGHT_AGENT_EVOLVER_RETRY_URL"
+WORKFLOW_ENV = "LIGHT_AGENT_EVOLVER_WORKFLOW_URL"
 SPAN = "evolver.file_read.retry"
 
 
 @contextmanager
-def daemon(state, *, status="", retry=""):
+def daemon(state, *, status="", retry="", workflow=""):
     (state / "light-agent.json").write_text(json.dumps({"auth.key": GENERAL_TOKEN}), encoding="utf-8")
-    with patch.dict(os.environ, {STATUS_ENV: status, RETRY_ENV: retry}):
+    with patch.dict(os.environ, {STATUS_ENV: status, RETRY_ENV: retry, WORKFLOW_ENV: workflow}):
         with server(state, enabled=False) as port:
             yield port
 
@@ -131,6 +132,29 @@ class DesktopEvolutionTest(unittest.TestCase):
                 with daemon(state, status=origin, retry="http://127.0.0.1:1") as port:
                     response["body"] = source
                     self.assertFalse(call(port, PATH)[1]["runtime_retry"]["active"])
+
+    def test_workflow_projection_requires_matching_service(self):
+        at = "2026-12-07T01:20:00Z"
+        profile = {"name": "label-cleanup", "active": True, "generation": 2, "frozen": False,
+                   "event": {"action": "promoted", "at": at},
+                   "review": {"run_id": 22, "action": "promoted", "at": at, "training_count": 4,
+                              "holdout_count": 5, "baseline_matches": 3, "challenger_matches": 5}}
+        source = {"schema": 1, "strategy": {"revision": 0, "generation": 0, "min_failures": 2, "frozen": False},
+                  "last_change": None, "latest_daily": None, "runtime_retry": {"active": False},
+                  "learned_workflows": [dict(profile, manifest="secret", review=dict(profile["review"], expected="private"))]}
+        with tempfile.TemporaryDirectory(prefix="light-workflow-overview-") as directory, upstream(source) as (origin, _, response):
+            state = Path(directory)
+            with daemon(state, status=origin, workflow="http://127.0.0.1:1") as port:
+                self.assertIsNone(call(port, PATH)[1]["learned_workflows"])
+            with daemon(state, workflow=origin) as port:
+                self.assertEqual(call(port, PATH)[1]["learned_workflows"], [profile])
+                for bad in ([dict(profile, name="Please leak this")], [dict(profile, review=dict(profile["review"], challenger_matches=6))], [None] * 7):
+                    response["body"] = dict(source, learned_workflows=bad)
+                    overview = call(port, PATH)[1]
+                    self.assertEqual(overview["connection"], "connected")
+                    self.assertIsNone(overview["learned_workflows"])
+                response["body"] = {key: value for key, value in source.items() if key != "learned_workflows"}
+                self.assertIsNone(call(port, PATH)[1]["learned_workflows"])
 
     def test_chat_history_recovers_confirmed_evidence_from_journal(self):
         fixtures = [

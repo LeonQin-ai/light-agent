@@ -1,9 +1,11 @@
 #include "action/tools.h"
 #include "runtime/policy_engine.h"
 #include "runtime/event_bus.h"
+#include "infra/evolver_status.h"
 #include "infra/metrics.h"
 #include "infra/util.h"
 #include "os/os_fs.h"
+#include "os/http.h"
 #include "os/os_time.h"
 #include "security/secret.h"
 #include "llm/router.h"
@@ -13,6 +15,8 @@
 #include <stdio.h>
 #include <stdatomic.h>
 #include "cJSON.h"
+
+static const tool evolved_workflow;
 
 struct tool_registry {
     const tool **tools;
@@ -47,7 +51,7 @@ int tool_register_ex(tool_registry *reg, const tool *t, int replace) {
         }
 
     if (i >= 0) {
-        if (!replace)
+        if (!replace || reg->tools[i] == &evolved_workflow)
             return -1; /* already registered */
         reg->tools[i] = t;
         return 0;
@@ -82,6 +86,8 @@ int tool_unregister(tool_registry *reg, const char *name) {
         return 0;
     for (size_t i = 0; i < reg->count; i++) {
         if (strcmp(reg->tools[i]->name, name) == 0) {
+            if (reg->tools[i] == &evolved_workflow)
+                return 0;
             if (i < reg->count - 1)
                 memmove(reg->tools + i, reg->tools + i + 1,
                         (reg->count - i - 1) * sizeof(tool *));
@@ -110,7 +116,8 @@ router *tool_registry_router(const tool_registry *reg) {
 }
 
 int tool_is_available(const tool_registry *reg, const tool *entry) {
-    return entry && (entry != tool_image_generate() || router_has_image(tool_registry_router(reg)));
+    return entry && (entry != tool_image_generate() || router_has_image(tool_registry_router(reg))) &&
+           (entry != &evolved_workflow || evolver_workflow_service());
 }
 
 /* Fast-mode subagent delegation. The agent loop (h_act) intercepts this tool
@@ -137,6 +144,65 @@ const tool *tool_delegate(void) {
     return &t;
 }
 
+static tool_result *run_evolved_workflow(const tool *self, const tool_ctx *ctx, const char *args_json) {
+    (void)self;
+    const char *base = evolver_workflow_service();
+    if (!base)
+        return tool_result_new(0, "Local workflow service is disabled.");
+    if ((ctx && ctx->should_abort && ctx->should_abort(ctx->abort_ud)) || !args_json || strlen(args_json) > 4096)
+        return tool_result_new(0, "Local workflow task was cancelled or its arguments are too large.");
+    cJSON *args = cJSON_ParseWithOpts(args_json, NULL, 1);
+    const cJSON *name = cJSON_GetObjectItemCaseSensitive(args, "name");
+    const cJSON *input = cJSON_GetObjectItemCaseSensitive(args, "input");
+    int valid = cJSON_IsObject(args) && cJSON_GetArraySize(args) == 2 && cJSON_IsString(name) &&
+                cJSON_IsString(input) && strlen(input->valuestring) <= 1024 && !strstr(args_json, "\\u0000");
+    cJSON_Delete(args);
+    if (!valid)
+        return tool_result_new(0, "A workflow name and at most 1024 bytes of input are required.");
+
+    http_stream *stream = http_stream_open(base, "POST", EVOLVER_WORKFLOW_PATH, args_json, "application/json", NULL, 1500);
+    if (!stream)
+        return tool_result_new(0, "Local workflow service is unavailable.");
+    int status = http_stream_status(stream);
+    char body[8193];
+    size_t size = 0;
+    int count = -1;
+    if (status == 200) {
+        while (size < sizeof body - 1) {
+            count = http_stream_read(stream, body + size, sizeof body - 1 - size);
+            if (count <= 0)
+                break;
+            size += (size_t)count;
+        }
+    }
+    http_stream_close(stream);
+    if (status == 404)
+        return tool_result_new(0, "This workflow has no active release.");
+    if (status == 400 || status == 422)
+        return tool_result_new(0, "Input is outside the workflow's supported format or size.");
+    body[size] = '\0';
+    if (count != 0 || !size || memchr(body, '\0', size) || strstr(body, "\\u0000"))
+        return tool_result_new(0, "Local workflow service returned an invalid receipt.");
+    cJSON *receipt = cJSON_ParseWithLengthOpts(body, size + 1, NULL, 1);
+    const cJSON *output = cJSON_GetObjectItemCaseSensitive(receipt, "output");
+    const cJSON *release = cJSON_GetObjectItemCaseSensitive(receipt, "release_id");
+    valid = cJSON_IsObject(receipt) && cJSON_GetArraySize(receipt) == 2 && cJSON_IsString(output) &&
+            strlen(output->valuestring) <= 1024 && cJSON_IsString(release) && strlen(release->valuestring) == 64 &&
+            strspn(release->valuestring, "0123456789abcdef") == 64;
+    tool_result *result = tool_result_new(valid, valid ? body : "Local workflow service returned an invalid receipt.");
+    cJSON_Delete(receipt);
+    return result;
+}
+
+static const tool evolved_workflow = {
+    "evolved_workflow",
+    "Run a named, approved local text transformation. Use only the name and input requested for the task. "
+    "Returns transformed text and the signed release ID used by the local service.",
+    "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},"
+    "\"input\":{\"type\":\"string\"}},\"required\":[\"name\",\"input\"],\"additionalProperties\":false}",
+    0, run_evolved_workflow, NULL,
+};
+
 void tool_register_builtins(tool_registry *reg) {
     tool_register(reg, tool_delegate());
     tool_register(reg, tool_file_read());
@@ -151,6 +217,7 @@ void tool_register_builtins(tool_registry *reg) {
     tool_register(reg, tool_mcp());
     tool_register(reg, tool_skill());
     tool_register(reg, tool_skill_manage());
+    tool_register(reg, &evolved_workflow);
     tool_register(reg, tool_glob());
     tool_register(reg, tool_grep());
 }

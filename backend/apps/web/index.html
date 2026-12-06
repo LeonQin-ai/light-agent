@@ -400,6 +400,9 @@
   .evolution-runtime[data-active=true]{border-top:3px solid var(--ok)}
   .evolution-runtime[data-active=true] .evolution-status{background:color-mix(in srgb,var(--ok) 18%,transparent)}
   .evolution-runtime[data-active=false] .evolution-status{background:var(--nav-hover)}
+  .evolution-workflows{display:grid;gap:10px}
+  .evolution-workflow-item{border:1px solid var(--border);border-radius:10px;padding:10px 12px;display:grid;gap:6px}
+  .evolution-workflow-item h3{margin:0;font-size:14px;overflow-wrap:anywhere}
   .evolution-change{border-top:3px solid var(--accent)}
   .evolution-delta{display:flex;align-items:center;gap:clamp(12px,4vw,32px);margin:18px 0 14px}
   .evolution-delta dl{margin:0}
@@ -2614,13 +2617,16 @@ async function load(panel){
 
 const EVOLUTION_SEEN_KEY = 'light-agent-evolution-seen';
 const EVOLUTION_RETRY_SEEN_KEY = 'light-agent-evolution-retry-seen';
+const EVOLUTION_WORKFLOWS_SEEN_KEY = 'light-agent-evolution-workflows-seen';
 let evolutionOverview = null;
 let evolutionRequest = null;
 let evolutionSeen = '';
 let evolutionRetrySeen = '';
+let evolutionWorkflowsSeen = new Map();
 try {
   evolutionSeen = localStorage.getItem(EVOLUTION_SEEN_KEY) || '';
   evolutionRetrySeen = localStorage.getItem(EVOLUTION_RETRY_SEEN_KEY) || '';
+  evolutionWorkflowsSeen = new Map(JSON.parse(localStorage.getItem(EVOLUTION_WORKFLOWS_SEEN_KEY) || '[]'));
 } catch {}
 
 function evolutionChangeKey(overview){
@@ -2671,6 +2677,26 @@ function evolutionRuntimeDetails(retry){
   </section>`;
 }
 
+function evolutionWorkflowDetails(workflows){
+  if(!workflows) return '';
+  const events = {promoted:'每日评估后自动发布',automatic_rollback:'验证效果下降后自动回滚',rollback:'人工回滚',resume:'已恢复学习'};
+  const actions = {promoted:'已发布工作流',automatic_rollback:'已回滚工作流',rejected:'候选未通过',unchanged:'沿用当前工作流',awaiting_examples:'等待更多样例',frozen:'学习已暂停'};
+  const items = workflows.map(workflow => {
+    const {event, review} = workflow;
+    const state = workflow.active ? (workflow.frozen ? '已启用 · 暂停学习' : '已启用') : (workflow.frozen ? '暂停学习' : '待启用');
+    const eventNote = event ? `<p class="evolution-caption">${events[event.action]} · ${esc(evolutionTime(event.at))}</p>` : '';
+    const summary = review ? `<p class="evolution-caption">评估记录 #${esc(review.run_id)} · ${actions[review.action]} · ${esc(review.training_count)} 个训练样例</p>` : '';
+    const evaluated = review?.holdout_count > 0 && ['promoted','automatic_rollback','rejected','unchanged'].includes(review.action);
+    const evidence = evaluated ? `<p class="evolution-caption">独立验证匹配数　原方案 ${esc(review.baseline_matches)} / ${esc(review.holdout_count)}　候选方案 ${esc(review.challenger_matches)} / ${esc(review.holdout_count)}</p>` : '';
+    return `<article class="evolution-workflow-item"><div class="evolution-panel-head"><h3>${esc(workflow.name)}</h3><span class="evolution-status">${state}</span></div>
+      ${eventNote}${summary}${evidence}</article>`;
+  }).join('');
+  return `<section class="card evolution-workflows" aria-labelledby="evolution-workflows-title">
+    <h2 id="evolution-workflows-title">学习到的工作流</h2>
+    ${items || '<p class="evolution-caption">尚未配置要学习的工作流。</p>'}
+  </section>`;
+}
+
 function evolutionDailyDetails(daily){
   if(!daily) return '<section class="card"><h2>每日自动评估</h2><p class="evolution-caption">还没有每日评估记录。</p></section>';
   const outcomes = {pending:'进行中',promoted:'已采用新的学习策略',unchanged:'沿用当前学习策略',insufficient_fresh_evidence:'新样本不足，沿用当前学习策略',frozen:'学习策略更新已暂停',stale_baseline:'评估期间学习策略已变更',rejected:'候选学习策略未通过评估',cancelled:'已取消',failed:'运行失败，已保存过程记录'};
@@ -2693,6 +2719,14 @@ function renderEvolution(){
   const retry = connected ? overview.runtime_retry : null;
   const rollout = retry?.active ? retry.rollout : null;
   const retryKey = rollout ? JSON.stringify([rollout.source, rollout.run_id, rollout.at]) : '';
+  const workflows = connected && Array.isArray(overview.learned_workflows) ? overview.learned_workflows : null;
+  const unreadWorkflows = [];
+  for(const workflow of workflows || []){
+    const event = workflow.event;
+    if(!event || event.action === 'resume') continue;
+    const changeKey = JSON.stringify([workflow.generation, event.action, event.at]);
+    if(evolutionWorkflowsSeen.get(workflow.name) !== changeKey) unreadWorkflows.push({workflow, changeKey});
+  }
   if(key && key !== evolutionSeen && current === 'evolution'){
     evolutionSeen = key;
     try { localStorage.setItem(EVOLUTION_SEEN_KEY, key); } catch {}
@@ -2701,9 +2735,18 @@ function renderEvolution(){
     evolutionRetrySeen = retryKey;
     try { localStorage.setItem(EVOLUTION_RETRY_SEEN_KEY, retryKey); } catch {}
   }
+  if(current === 'evolution' && unreadWorkflows.length){
+    for(const {workflow, changeKey} of unreadWorkflows){
+      evolutionWorkflowsSeen.delete(workflow.name);
+      evolutionWorkflowsSeen.set(workflow.name, changeKey);
+    }
+    evolutionWorkflowsSeen = new Map([...evolutionWorkflowsSeen].slice(-32));
+    try { localStorage.setItem(EVOLUTION_WORKFLOWS_SEEN_KEY, JSON.stringify([...evolutionWorkflowsSeen])); } catch {}
+    unreadWorkflows.length = 0;
+  }
   const unreadStrategy = !!key && key !== evolutionSeen;
   const unreadRetry = !!retryKey && retryKey !== evolutionRetrySeen;
-  const unread = unreadRetry || unreadStrategy;
+  const unread = unreadRetry || unreadStrategy || unreadWorkflows.length > 0;
   const badge = $('evolution-badge');
   const badgeLabel = unread ? '有更新' : !connected ?
     ({unconfigured:'未连接',unsupported:'不可用',unavailable:'暂时离线',unauthorized:'无权限'}[connection] || '') :
@@ -2715,6 +2758,12 @@ function renderEvolution(){
     note.hidden = !unread;
     const notice = [];
     if(unreadRetry) notice.push('文件读取自动重试已开启');
+    if(unreadWorkflows.length === 1){
+      const {workflow} = unreadWorkflows[0];
+      notice.push(`${workflow.event.action === 'promoted' ? '学习工作流已发布' : '学习工作流已回滚'} · ${workflow.name}`);
+    }else if(unreadWorkflows.length > 1){
+      notice.push(`${unreadWorkflows.length} 个学习工作流有更新`);
+    }
     if(unreadStrategy) notice.push(change.action === 'rollback' ? '学习策略已回滚' : '学习策略已更新');
     $('chat-evolution-label').textContent = notice.join(' · ');
   }
@@ -2729,7 +2778,7 @@ function renderEvolution(){
     box.innerHTML = `<div class="card evolution-caption" role="status">${status[connection] || '正在加载进化记录…'}</div>`;
     return;
   }
-  box.innerHTML = evolutionRuntimeDetails(retry) + evolutionChangeDetails(overview.strategy, change) +
+  box.innerHTML = evolutionRuntimeDetails(retry) + evolutionWorkflowDetails(workflows) + evolutionChangeDetails(overview.strategy, change) +
     evolutionDailyDetails(overview.latest_daily);
 }
 

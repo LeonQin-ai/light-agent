@@ -83,7 +83,6 @@ const path = require('node:path');
     assert.deepEqual(await details.locator('.evolution-metrics dd').allTextContents(),['12 个','+12','0 个']);
     assert.match(await details.textContent(),/历史回放：4 \/ 4/);
     assert.match(await details.textContent(),/已完成 11 \/ 11 个阶段/);
-    if(process.env.UI_EVOLUTION_SCREENSHOT) await page.screenshot({path:process.env.UI_EVOLUTION_SCREENSHOT});
 
     await page.reload();
     await proof.waitFor();
@@ -91,9 +90,32 @@ const path = require('node:path');
     assert.equal(await note.isVisible(),false,'opening the record marks its version read across reloads');
     assert.equal(await badge.textContent(),'');
 
+    const deployedWorkflow = {name:'label-cleanup',active:true,generation:1,frozen:false,
+      event:{action:'promoted',at:'2026-12-07T01:20:00Z'},
+      review:{run_id:2,action:'promoted',at:'2026-12-07T01:20:00Z',training_count:4,holdout_count:5,baseline_matches:0,challenger_matches:5}};
+    overview = {...overview,learned_workflows:[deployedWorkflow]};
+    await page.evaluate(() => loadEvolution());
+    await note.getByText('学习工作流已发布 · label-cleanup',{exact:true}).waitFor();
+    await note.getByRole('button',{name:'查看变化'}).click();
+    const workflows = details.getByRole('region',{name:'学习到的工作流'});
+    await workflows.getByText('每日评估后自动发布',{exact:false}).waitFor();
+    assert.match(await workflows.textContent(),/原方案 0 \/ 5.*候选方案 5 \/ 5/s);
+    if(process.env.UI_EVOLUTION_SCREENSHOT) await page.screenshot({path:process.env.UI_EVOLUTION_SCREENSHOT});
+    assert.equal(await badge.textContent(),'');
+    await page.reload();
+    await page.waitForFunction(() => evolutionOverview?.learned_workflows?.length === 1);
+    assert.equal(await note.isVisible(),false,'workflow notifications stay read after restarting the view');
+
+    overview = {...overview,learned_workflows:[{...deployedWorkflow,active:false,generation:2,frozen:true,
+      event:{action:'automatic_rollback',at:'2026-12-08T01:20:00Z'},
+      review:{...deployedWorkflow.review,run_id:3,action:'automatic_rollback',at:'2026-12-08T01:20:00Z',challenger_matches:0}}]};
+    await page.evaluate(() => loadEvolution());
+    await note.getByText('学习工作流已回滚 · label-cleanup',{exact:true}).waitFor();
+
     await page.setViewportSize({width:650,height:540});
     await page.getByRole('button',{name:'显示或隐藏菜单'}).click();
     await sidebar.click();
+    await workflows.getByText('验证效果下降后自动回滚',{exact:false}).waitFor();
     assert.equal(await page.locator('#sidebar').evaluate(element => element.classList.contains('open')),false);
     assert.ok(await page.locator('.evolution-view').evaluate(element => element.scrollWidth <= element.clientWidth));
     overviewStatus = 503;
