@@ -171,6 +171,7 @@ struct reasoning {
     task *run_task;
     const char *completion_prompt; /* borrowed node instruction, excluding upstream context */
     int64_t trace_task_id; /* Flow nodes have no run_task pointer */
+    int64_t trace_parent_id;
     unsigned applied_updates;
     llm *llm;
     tool_registry *tools;
@@ -1230,6 +1231,11 @@ void reasoning_set_task(reasoning *r, task *t) {
 }
 void reasoning_set_completion_prompt(reasoning *r, const char *prompt) { if(r) r->completion_prompt=prompt; }
 void reasoning_set_trace_task_id(reasoning *r, int64_t task_id) { if (r) r->trace_task_id = task_id; }
+
+void reasoning_set_trace_parent(reasoning *r, int64_t parent_span_id) {
+    if (r)
+        r->trace_parent_id = parent_span_id;
+}
 static int run_aborted(reasoning *r) {
     if (r->abort_parent && task_should_abort(r->abort_parent)) return 1;
     if (!r->run_task || !task_should_abort(r->run_task)) return 0;
@@ -2909,6 +2915,7 @@ static int h_reason(state_machine *sm, void *ud, const char *input, char **out) 
     long long t_llm0 = time_now_ms();
     progress_emit(r, "planning");
     int64_t llm_span = trace_begin_task(r->trace, r->run_task ? r->run_task->id : r->trace_task_id, "llm.plan");
+    trace_span_context(r->trace, llm_span, 0, r->trace_parent_id);
     r->planner_response_truncated=0;
     int output_override = r->planner_output_escalated ? 65536 : 0;
     planner_model_diagnostic diagnostic = {0};
@@ -3131,11 +3138,11 @@ static void utf8_head_copy(char *dst, size_t cap, const char *src) {
 /* Record one executed action in the step registry (Claude-Code style
  * "● Tool(args) ⎿ out-head" display; args/out are truncated heads). */
 static void step_strings_free(struct run_step *step) { free(step->image_preview); free(step->args); free(step->out); free(step->evidence_path); }
-static void run_step_add(reasoning *r, const char *tool, const char *args, const char *out, int ok, int ms) {
+static unsigned run_step_add(reasoning *r, const char *tool, const char *args, const char *out, int ok, int ms) {
     struct run_step *st;
 
     if (!r)
-        return;
+        return 0;
     mutex_lock(&r->progress_mtx);
     if (r->n_steps >= 256) {
         step_strings_free(&r->steps[0]);
@@ -3145,7 +3152,7 @@ static void run_step_add(reasoning *r, const char *tool, const char *args, const
     if (r->n_steps == r->steps_cap) {
         int ncap = r->steps_cap ? r->steps_cap * 2 : 16;
         struct run_step *ns = realloc(r->steps, (size_t)ncap * sizeof(*ns));
-        if (!ns) { mutex_unlock(&r->progress_mtx); return; }
+        if (!ns) { mutex_unlock(&r->progress_mtx); return 0; }
         r->steps = ns;
         r->steps_cap = ncap;
     }
@@ -3197,9 +3204,11 @@ static void run_step_add(reasoning *r, const char *tool, const char *args, const
     }
     st->ok = ok;
     st->ms = ms;
+    unsigned step_id = st->id;
     mutex_unlock(&r->progress_mtx);
     r->prog_tool[0] = 0;
     progress_emit(r, "executing");
+    return step_id;
 }
 
 /* Object key order/whitespace are not progress. Arrays retain their order. */
@@ -3617,14 +3626,30 @@ static void probe_mark_executed(reasoning *r,int probe_only,const char *tool,
     }
     cJSON_Delete(args);
 }
-/* Fast-mode parallel read-only batch: workers only produce executor results
+static int64_t trace_tool_begin(reasoning *r, const char *tool) {
+    char span_name[64] = "tool.";
+    size_t len = 5;
+    for (const unsigned char *s = (const unsigned char *)tool; s && *s && len + 1 < sizeof span_name; s++) {
+        unsigned char c = *s;
+        span_name[len++] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '_' || c == '-') ? (char)c : '_';
+    }
+    span_name[len] = '\0';
+    int64_t span = trace_begin_task(r->trace, r->run_task ? r->run_task->id : r->trace_task_id, span_name);
+    trace_span_context(r->trace, span, 0, r->trace_parent_id);
+    return span;
+}
+
+/* Fast-mode parallel read-only batch: workers produce executor results and timings
  * into disjoint slots; every ledger/step/progress update stays sequential in
  * h_act's main loop, so observation semantics are identical to serial runs. */
 typedef struct fast_job {
+    reasoning *reason;
     executor *exec;
     planned_action *actions;
     executor_result **results;
     int *ercs; /* erc+1 per slot; 0 = not executed (main loop runs it serially) */
+    int64_t *spans;
     int n, stride, start;
 } fast_job;
 
@@ -3632,7 +3657,10 @@ static void fast_read_worker(void *arg) {
     fast_job *j = arg;
     for (int i = j->start; i < j->n; i += j->stride) {
         executor_result *er = NULL;
+        int64_t span = trace_tool_begin(j->reason, j->actions[i].tool);
         int erc = executor_execute(j->exec, j->actions[i].tool, j->actions[i].args_json, &er);
+        trace_end(j->reason->trace, span, erc == 0 && er && er->ok ? 1 : -1);
+        j->spans[i] = span;
         if (erc != 0 && er) {
             executor_result_free(er);
             er = NULL;
@@ -3769,6 +3797,7 @@ static int h_act(state_machine *sm, void *ud, const char *input, char **out) {
      * mutate state, needs approval, hooks or policy refusal stays serial. */
     executor_result **fast_results = NULL;
     int *fast_ercs = NULL;
+    int64_t *fast_spans = NULL;
     if (r->gate_mode && !tx && exec && r->n_actions >= 2 && !r->hooks &&
         (!r->run_task || r->run_task->permission_mode == 0)) {
         int eligible = 1;
@@ -3789,12 +3818,13 @@ static int h_act(state_machine *sm, void *ud, const char *input, char **out) {
         if (eligible) {
             fast_results = calloc((size_t)r->n_actions, sizeof(*fast_results));
             fast_ercs = calloc((size_t)r->n_actions, sizeof(*fast_ercs));
-            if (fast_results && fast_ercs) {
+            fast_spans = calloc((size_t)r->n_actions, sizeof(*fast_spans));
+            if (fast_results && fast_ercs && fast_spans) {
                 int workers = r->n_actions < 4 ? r->n_actions : 4;
                 fast_job jobs[4];
                 thread_t *threads[4] = {0};
                 for (int k = 0; k < workers; k++) {
-                    jobs[k] = (fast_job){exec, r->actions, fast_results, fast_ercs, r->n_actions, workers, k};
+                    jobs[k] = (fast_job){r, exec, r->actions, fast_results, fast_ercs, fast_spans, r->n_actions, workers, k};
                     threads[k] = thread_create(fast_read_worker, &jobs[k]);
                     if (!threads[k])
                         fast_read_worker(&jobs[k]); /* spawn failed → inline */
@@ -3806,6 +3836,7 @@ static int h_act(state_machine *sm, void *ud, const char *input, char **out) {
             } else {
                 free(fast_results); fast_results = NULL;
                 free(fast_ercs); fast_ercs = NULL;
+                free(fast_spans); fast_spans = NULL;
             }
         }
     }
@@ -4186,17 +4217,8 @@ static int h_act(state_machine *sm, void *ud, const char *input, char **out) {
         r->prog_tool_calls++;
         long long t_tool0 = time_now_ms();
         capture_action_output_versions(r,r->actions[i].args_json);
-        char span_name[64] = "tool.";
-        size_t span_len = strlen(span_name);
-        const unsigned char *tool_name = (const unsigned char *)r->actions[i].tool;
-        while (tool_name && *tool_name && span_len + 1 < sizeof(span_name)) {
-            unsigned char c = *tool_name++;
-            span_name[span_len++] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                                     (c >= '0' && c <= '9') || c == '_' || c == '-') ? (char)c : '_';
-        }
-        span_name[span_len] = '\0';
-        int64_t tool_span = trace_begin_task(r->trace, r->run_task ? r->run_task->id : r->trace_task_id,
-                                             span_name);
+        int preexecuted = fast_ercs && fast_ercs[i];
+        int64_t tool_span = preexecuted ? fast_spans[i] : trace_tool_begin(r, r->actions[i].tool);
         cJSON *span_args = cJSON_Parse(r->actions[i].args_json);
         const char *span_command = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(span_args,"command"));
         strbuf git_command; strbuf_init(&git_command);
@@ -4224,7 +4246,7 @@ static int h_act(state_machine *sm, void *ud, const char *input, char **out) {
         } else if (exec) {
             executor_result *er = NULL;
             int erc;
-            if (fast_ercs && fast_ercs[i]) {
+            if (preexecuted) {
                 /* Consume the parallel pre-pass result (ownership transfers). */
                 erc = fast_ercs[i] - 1;
                 er = fast_results[i];
@@ -4271,10 +4293,13 @@ static int h_act(state_machine *sm, void *ud, const char *input, char **out) {
             }
         }
         if (command_span) trace_command_details(r->trace,tool_span,NULL,full_step_out ? full_step_out : step_out);
-        trace_end(r->trace, tool_span, rc == 0 ? 1 : -1);
+        if (!preexecuted)
+            trace_end(r->trace, tool_span, rc == 0 ? 1 : -1);
         r->prog_tool_ms += time_now_ms() - t_tool0;
-        run_step_add(r, r->actions[i].tool, r->actions[i].args_json, full_step_out ? full_step_out : step_out, rc == 0 ? 1 : 0,
-                     (int)(time_now_ms() - t_tool0));
+        unsigned step_id = run_step_add(r, r->actions[i].tool, r->actions[i].args_json,
+                                        full_step_out ? full_step_out : step_out, rc == 0 ? 1 : 0,
+                                        (int)(time_now_ms() - t_tool0));
+        trace_span_context(r->trace, tool_span, step_id, 0);
         if(r->n_steps)remember_tool_image(r,&r->steps[r->n_steps-1]);
         if (rc == 0) record_discovered_read_paths(r, r->actions[i].tool, r->actions[i].args_json, full_step_out ? full_step_out : step_out);
         if(rc==0)observe_action_progress(r,&r->actions[i],output_hash,is_search,full_step_out?full_step_out:step_out);
@@ -4421,6 +4446,7 @@ static int h_act(state_machine *sm, void *ud, const char *input, char **out) {
                 executor_result_free(fast_results[i]);
         free(fast_results);
         free(fast_ercs);
+        free(fast_spans);
     }
     /* Delegate results skipped by dedup/short-circuit/abort are still owned
      * here; consumed slots were NULLed so this never double-frees. */

@@ -20,6 +20,9 @@ typedef struct trace_span {
     int64_t start_ms;
     int64_t end_ms; /* 0 = still open */
     int status;     /* 0 = running, 1 = ok, -1 = error */
+    unsigned step_id;
+    int64_t parent_id, tokens_in, tokens_out;
+    int usage_reported;
     char *command, *result; /* optional bounded UTF-8 command execution details */
     int command_truncated, result_truncated;
 } trace_span;
@@ -33,6 +36,10 @@ int64_t trace_begin(trace *t, const char *name);
 int64_t trace_begin_task(trace *t, int64_t task_id, const char *name);
 /* Close a span by id. status: 1 ok, -1 error. Unknown ids are ignored. */
 void trace_end(trace *t, int64_t id, int status);
+/* Relate a span to a numeric step and, when nested, its parent span. */
+void trace_span_context(trace *t, int64_t id, unsigned step_id, int64_t parent_id);
+/* Attach reported input and total output tokens to the task's root span. */
+void trace_task_usage(trace *t, int64_t task_id, int64_t tokens_in, int64_t tokens_out);
 /* NULL leaves the existing field unchanged; SSH passwords are redacted. */
 void trace_command_details(trace *t, int64_t id, const char *command, const char *result);
 
@@ -43,7 +50,7 @@ int trace_task_succeeded(trace *t, int64_t task_id, const char *name);
 char *trace_json(trace *t);
 /* task_id < 0 returns every span; otherwise only the matching task. */
 char *trace_json_task(trace *t, int64_t task_id);
-/* The newest `limit` matching spans (0 = all), for bounded journal records. */
+/* The newest matching spans, retaining task.run if present (0 = all). */
 char *trace_json_task_limit(trace *t, int64_t task_id, size_t limit);
 /* Clear all spans. */
 void trace_clear(trace *t);

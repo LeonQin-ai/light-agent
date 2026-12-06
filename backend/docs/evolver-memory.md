@@ -19,4 +19,6 @@ The receiver verifies the configured producer, the evidence schema, and the hist
 
 Light Agent persists the observation in the native Memory OS canonical record directory `<state>/memory/records` and makes the global semantic record available to sessions that include shared memory through Context MMU. The record identifies historical replay, so runtime retry decisions still require their own idempotency check. The input contains identifiers and counters.
 
+Send `{"run_id":"27"}` to `POST /v1/memory/evolution-lessons/revoke` with the same producer token to retire a lesson. The record retains its text and becomes unavailable to Context MMU recall. The response includes `deprecated: true` and the stable `record_id`. A retirement that arrives before the original import is kept as a canonical record. Repeated retirement and late imports return `duplicate: true` and `deprecated: true` for the same producer and run.
+
 Run `python tests/test_evolver_lessons_e2e.py` against a built Light Agent. Use `COA_EVOLVER_TEST_BINARY` if the binary is outside the usual build directory.

@@ -3825,6 +3825,18 @@ static void test_trace(void) {
     j = trace_json_task_limit(t, -1, 1);
     CHECK(j && strstr(j, "llm.plan") != NULL && strstr(j, "span-a") == NULL);
     free(j);
+    int64_t task_span = trace_begin_task(t, 55, "task.run");
+    int64_t older_step = trace_begin_task(t, 55, "tool.older");
+    int64_t latest_step = trace_begin_task(t, 55, "tool.file_read");
+    trace_span_context(t, latest_step, 2, task_span);
+    trace_end(t, older_step, 1);
+    trace_end(t, latest_step, 1);
+    trace_end(t, task_span, 1);
+    trace_task_usage(t, 55, 17, 0);
+    j = trace_json_task_limit(t, 55, 2);
+    CHECK(j && strstr(j, "task.run") && strstr(j, "tool.file_read") && !strstr(j, "tool.older"));
+    CHECK(j && strstr(j, "\"tokens_in\":17") && strstr(j, "\"tokens_out\":0") && strstr(j, "\"step_id\":2"));
+    free(j);
     trace_clear(t);
     CHECK(trace_count(t) == 0);
     /* #205: details survive persistence/filtering, remain valid UTF-8 and
@@ -6336,6 +6348,23 @@ static void test_flow(void) {
             CHECK(flow_run(&ctx, dag, 777, &ans, &trace) == 0);
             char *spans = trace_json_task(ctx.trace, 777);
             CHECK(spans && strstr(spans, "llm.plan") != NULL && strstr(spans, "tool.file_write") != NULL);
+            cJSON *flow_spans = spans ? cJSON_Parse(spans) : NULL, *span;
+            int first_node = 0, second_node = 0, correlated_tool = 0;
+            cJSON_ArrayForEach(span, flow_spans) {
+                const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(span, "name"));
+                if (name && strcmp(name, "workflow.step") == 0) {
+                    int step = (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(span, "step_id"));
+                    int id = (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(span, "id"));
+                    if (step == 1)
+                        first_node = id;
+                    else if (step == 2)
+                        second_node = id;
+                } else if (name && strcmp(name, "tool.file_write") == 0) {
+                    correlated_tool = (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(span, "parent_id"));
+                }
+            }
+            CHECK(first_node > 0 && second_node > 0 && first_node != second_node && correlated_tool == first_node);
+            cJSON_Delete(flow_spans);
             free(spans);
             prog = flow_progress_json(777);
             CHECK(prog && strstr(prog, "\"id\":\"a\"") && strstr(prog, "\"id\":\"b\"") &&
@@ -7312,7 +7341,24 @@ static void test_memory_runtime_bridge(void) {
     CHECK(rt != NULL && memory_runtime_count(rt) >= 1);
     a = rt ? memory_runtime_recall(rt, "session/A", "alpha verified", 4096) : NULL;
     CHECK(a && strstr(a, "ALPHA_VERIFIED"));
-    free(a); memory_runtime_free(rt);
+    free(a);
+    if (rt) {
+        const char lesson[] = "{\"run_id\":\"103\",\"category\":\"retirement_fixture\","
+                              "\"source_traces\":[\"trace-a\",\"trace-b\"],"
+                              "\"historical_result\":{\"category\":\"retirement_fixture\",\"observed\":3,\"recovered\":3}}";
+        const char request[] = "{\"run_id\":\"103\"}";
+        char id[MEM_ID_MAX], source[48];
+        snprintf(source, sizeof source, "test-producer-%lld", (long long)time_now_us());
+        CHECK(memory_runtime_ingest_lesson(rt, source, lesson, strlen(lesson), id, sizeof id) == MEMORY_EVOLVER_STORED);
+        a = memory_runtime_recall(rt, "global", "retirement_fixture", 4096);
+        CHECK(a && strstr(a, "historical replay for retirement_fixture failures"));
+        free(a);
+        CHECK(memory_runtime_revoke_lesson(rt, source, request, strlen(request), id, sizeof id) == MEMORY_EVOLVER_STORED);
+        a = memory_runtime_recall(rt, "global", "retirement_fixture", 4096);
+        CHECK(a && !strstr(a, "historical replay for retirement_fixture failures"));
+        free(a);
+    }
+    memory_runtime_free(rt);
 }
 
 typedef struct mmu_agent_fixture { int saw_private; } mmu_agent_fixture;

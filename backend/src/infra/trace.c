@@ -110,6 +110,39 @@ void trace_end(trace *t, int64_t id, int status) {
     mutex_unlock(&t->mtx);
 }
 
+void trace_span_context(trace *t, int64_t id, unsigned step_id, int64_t parent_id) {
+    if (!t || id <= 0 || (!step_id && parent_id <= 0))
+        return;
+    mutex_lock(&t->mtx);
+    for (size_t i = 0; i < t->count; i++) {
+        trace_span *span = &t->spans[(t->next + t->cap - 1 - i) % t->cap];
+        if (span->id == id) {
+            if (step_id)
+                span->step_id = step_id;
+            if (parent_id > 0)
+                span->parent_id = parent_id;
+            break;
+        }
+    }
+    mutex_unlock(&t->mtx);
+}
+
+void trace_task_usage(trace *t, int64_t task_id, int64_t tokens_in, int64_t tokens_out) {
+    if (!t || task_id < 0 || tokens_in < 0 || tokens_out < 0)
+        return;
+    mutex_lock(&t->mtx);
+    for (size_t i = 0; i < t->count; i++) {
+        trace_span *span = &t->spans[(t->next + t->cap - 1 - i) % t->cap];
+        if (span->task_id == task_id && span->name && strcmp(span->name, "task.run") == 0) {
+            span->tokens_in = tokens_in;
+            span->tokens_out = tokens_out;
+            span->usage_reported = 1;
+            break;
+        }
+    }
+    mutex_unlock(&t->mtx);
+}
+
 void trace_command_details(trace *t, int64_t id, const char *command, const char *result) {
     if (!t || (!command && !result)) return;
     int ct = 0, rt = 0;
@@ -191,6 +224,14 @@ char *trace_json_task_limit(trace *t, int64_t task_id, size_t limit) {
         cJSON_AddNumberToObject(o, "end_ms", (double)s->end_ms);
         cJSON_AddNumberToObject(o, "duration_ms", (double)((s->end_ms ? s->end_ms : time_now_ms()) - s->start_ms));
         cJSON_AddNumberToObject(o, "status", s->status);
+        if (s->step_id)
+            cJSON_AddNumberToObject(o, "step_id", (double)s->step_id);
+        if (s->parent_id > 0)
+            cJSON_AddNumberToObject(o, "parent_id", (double)s->parent_id);
+        if (s->usage_reported) {
+            cJSON_AddNumberToObject(o, "tokens_in", (double)s->tokens_in);
+            cJSON_AddNumberToObject(o, "tokens_out", (double)s->tokens_out);
+        }
         if (s->command) {
             cJSON_AddStringToObject(o, "command", s->command);
             cJSON_AddBoolToObject(o, "command_truncated", s->command_truncated);
@@ -200,8 +241,12 @@ char *trace_json_task_limit(trace *t, int64_t task_id, size_t limit) {
             cJSON_AddBoolToObject(o, "result_truncated", s->result_truncated);
         }
         cJSON_AddItemToArray(arr, o);
-        if (limit && (size_t)cJSON_GetArraySize(arr) > limit)
-            cJSON_Delete(cJSON_DetachItemFromArray(arr, 0));
+        if (limit && (size_t)cJSON_GetArraySize(arr) > limit) {
+            const cJSON *first = cJSON_GetArrayItem(arr, 0);
+            const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(first, "name"));
+            int keep_root = task_id >= 0 && name && strcmp(name, "task.run") == 0;
+            cJSON_Delete(cJSON_DetachItemFromArray(arr, keep_root));
+        }
     }
 
     mutex_unlock(&t->mtx);

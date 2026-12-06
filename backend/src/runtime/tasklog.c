@@ -373,7 +373,31 @@ static int trace_copy_field(cJSON *output, const cJSON *input, const char *name,
     return !cJSON_IsNumber(field) || cJSON_AddNumberToObject(output, name, field->valuedouble);
 }
 
-static int append_trace_event(cJSON *records, cJSON *record) {
+static const char *trace_public_name(const char *name) {
+    static const char *allowed[] = {
+        "task.run", "llm.plan", "workflow.step", "evolver.file_read.retry",
+        "tool.file_read", "tool.file_write", "tool.file_edit", "tool.file_delete",
+        "tool.file_copy", "tool.glob", "tool.grep", "tool.list_dir", "tool.shell",
+        "tool.git", "tool.delegate", "tool.http_request", "tool.web_fetch", "tool.web_search",
+        "tool.image_generate", "tool.skill_manage", "tool.memory_search", "tool.memory_store"
+    };
+    if (!name)
+        return "other";
+    for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++)
+        if (strcmp(name, allowed[i]) == 0)
+            return allowed[i];
+    return strncmp(name, "tool.", 5) == 0 ? "tool.other" : "other";
+}
+
+static int trace_copy_counter(cJSON *out, const cJSON *in, const char *name) {
+    const cJSON *field = cJSON_GetObjectItemCaseSensitive(in, name);
+    if (!cJSON_IsNumber(field) || !(field->valuedouble >= 0 && field->valuedouble <= 9007199254740991.0) ||
+        field->valuedouble != (double)(uint64_t)field->valuedouble)
+        return 1;
+    return cJSON_AddNumberToObject(out, name, field->valuedouble) != NULL;
+}
+
+static int append_trace_event(cJSON *records, cJSON *record, unsigned version) {
     const cJSON *spans = cJSON_GetObjectItemCaseSensitive(record, "spans");
     const cJSON *id = cJSON_GetObjectItemCaseSensitive(record, "id");
     if (!trace_is_terminal(record) || !cJSON_IsArray(spans) || !cJSON_IsNumber(id) ||
@@ -383,7 +407,8 @@ static int append_trace_event(cJSON *records, cJSON *record) {
     if (!entry)
         return -1;
     if (!trace_copy_field(entry, record, "id", 0, 0) || !trace_copy_field(entry, record, "status", 1, 24) ||
-        !trace_copy_field(entry, record, "session", 1, 128) || !trace_copy_field(entry, record, "ts", 0, 0))
+        (version == 1 && !trace_copy_field(entry, record, "session", 1, 128)) ||
+        !trace_copy_field(entry, record, "ts", 0, 0))
         goto failed;
     cJSON *dst = cJSON_AddArrayToObject(entry, "spans");
     if (!dst)
@@ -405,8 +430,18 @@ static int append_trace_event(cJSON *records, cJSON *record) {
         for (size_t i = 0; i < sizeof numbers / sizeof numbers[0]; i++)
             if (!trace_copy_field(item, span, numbers[i], 0, 0))
                 goto failed;
-        if (!trace_copy_field(item, span, "name", 1, 120))
-            goto failed;
+        if (version == 1) {
+            if (!trace_copy_field(item, span, "name", 1, 120))
+                goto failed;
+        } else {
+            const char *name = trace_public_name(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(span, "name")));
+            if (!cJSON_AddStringToObject(item, "name", name))
+                goto failed;
+            static const char *context[] = {"step_id", "parent_id", "tokens_in", "tokens_out"};
+            for (size_t i = 0; i < sizeof context / sizeof context[0]; i++)
+                if (!trace_copy_counter(item, span, context[i]))
+                    goto failed;
+        }
     }
     if (!cJSON_AddItemToArray(records, entry))
         goto failed;
@@ -416,12 +451,13 @@ failed:
     return -1;
 }
 
-tasklog_trace_result tasklog_trace_page(tasklog *tl, const char *after, unsigned limit, char **page) {
+tasklog_trace_result tasklog_trace_page_version(tasklog *tl, const char *after, unsigned limit,
+                                                unsigned version, char **page) {
     if (!tl || !page)
         return TASKLOG_TRACE_PAGE_ERROR;
     *page = NULL;
     trace_cursor cursor;
-    if (limit < 1 || limit > 100 || trace_cursor_parse(after, &cursor) != 0)
+    if (limit < 1 || limit > 100 || (version != 1 && version != 2) || trace_cursor_parse(after, &cursor) != 0)
         return TASKLOG_TRACE_CURSOR_INVALID;
     int resume = after && *after;
     uint64_t size = 0, generation = 0;
@@ -499,7 +535,7 @@ tasklog_trace_result tasklog_trace_page(tasklog *tl, const char *after, unsigned
             goto done;
         cJSON *record = parse_trace_line(line, used - 1);
         if (cJSON_IsObject(record)) {
-            int added = append_trace_event(records, record);
+            int added = append_trace_event(records, record, version);
             uint64_t anchor = trace_anchor(record);
             cJSON_Delete(record);
             if (added < 0)
@@ -521,7 +557,8 @@ tasklog_trace_result tasklog_trace_page(tasklog *tl, const char *after, unsigned
         snprintf(next, sizeof next, "v1.%016llx.%016llx.%016llx.%016llx", (unsigned long long)generation,
                  (unsigned long long)cursor.offset, (unsigned long long)cursor.anchor_offset,
                  (unsigned long long)cursor.anchor);
-    if (!cJSON_AddStringToObject(root, "next_cursor", next) || !cJSON_AddBoolToObject(root, "has_more", more) ||
+    if ((version == 2 && !cJSON_AddNumberToObject(root, "version", 2)) ||
+        !cJSON_AddStringToObject(root, "next_cursor", next) || !cJSON_AddBoolToObject(root, "has_more", more) ||
         !cJSON_AddNumberToObject(root, "skipped_records", skipped))
         goto done;
     *page = cJSON_PrintUnformatted(root);
@@ -533,6 +570,10 @@ done:
     if (file)
         fclose(file);
     return status;
+}
+
+tasklog_trace_result tasklog_trace_page(tasklog *tl, const char *after, unsigned limit, char **page) {
+    return tasklog_trace_page_version(tl, after, limit, 1, page);
 }
 
 char *tasklog_session_states_json(tasklog *tl){

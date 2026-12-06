@@ -144,10 +144,10 @@ static char *safe_overview(const cJSON *source, int runtime_configured) {
     };
     static const field daily[] = {
         {"id", FIELD_INTEGER, NULL}, {"date", FIELD_DATE, NULL},
-        {"state", FIELD_ENUM, "pending|completed|cancelled"}, {"started_at", FIELD_TIME, NULL},
+        {"state", FIELD_ENUM, "pending|completed|cancelled|failed"}, {"started_at", FIELD_TIME, NULL},
         {"finished_at", FIELD_OPTIONAL_TIME, NULL}, {"stages_completed", FIELD_INTEGER, NULL},
         {"stages_total", FIELD_INTEGER, NULL},
-        {"outcome", FIELD_ENUM, "pending|promoted|unchanged|insufficient_fresh_evidence|frozen|stale_baseline|rejected|cancelled"},
+        {"outcome", FIELD_ENUM, "pending|promoted|unchanged|insufficient_fresh_evidence|frozen|stale_baseline|rejected|cancelled|failed"},
     };
     static const field evidence[] = {
         {"category", FIELD_ENUM, "tool|timeout|execution|cancelled|success|other"},

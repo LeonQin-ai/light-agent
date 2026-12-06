@@ -65,6 +65,9 @@ static void task_done(task *t, void *ud) {
      * they see the history record, so minimize that window (state-store and
      * flow-store writes can block on disk I/O). */
     char *trace = task_trace_copy(t);
+    int64_t tokens_in, tokens_out;
+    if (usage_task_totals(ctx->usage, t->id, &tokens_in, &tokens_out))
+        trace_task_usage(ctx->trace, t->id, tokens_in, tokens_out);
     char *spans = trace_json_task_limit(ctx->trace, t->id, 128);
     tasklog_record_access(ctx->tasklog, t->id, st, t->tag, t->userdata==(void *)4 ? NULL : t->input, t->output, trace, spans,t->permission_mode);
     free(trace);

@@ -3243,9 +3243,10 @@ static int h_memory(const http_request *req, http_response *resp, void *ud) {
 
 static int h_memory_evolution_lesson(const http_request *req, http_response *resp, void *ud) {
     runtime_ctx *ctx = ud;
+    int revoke = strcmp(req->path, "/v1/memory/evolution-lessons/revoke") == 0;
     const char *token = getenv("COA_EVOLVER_LESSON_TOKEN");
     size_t token_len = token ? strlen(token) : 0;
-    if (strcmp(req->path, "/v1/memory/evolution-lessons") != 0 || token_len < 32 || token_len > 256 ||
+    if ((!revoke && strcmp(req->path, "/v1/memory/evolution-lessons") != 0) || token_len < 32 || token_len > 256 ||
         auth_check(ctx->auth, token)) {
         resp->status = 404;
         http_resp_json(resp, "{\"error\":\"evolution lesson import unavailable\"}");
@@ -3279,15 +3280,19 @@ static int h_memory_evolution_lesson(const http_request *req, http_response *res
         return 0;
     }
     const char *source = getenv("COA_EVOLVER_LESSON_SOURCE");
+    if (!source || !*source)
+        source = "agent-evolver";
     char record_id[64];
-    memory_evolver_status status = memory_runtime_ingest_lesson(
-        ctx->memory_v3, source && *source ? source : "agent-evolver", req->body, req->body_len,
-        record_id, sizeof(record_id));
+    memory_evolver_status status = revoke
+        ? memory_runtime_revoke_lesson(ctx->memory_v3, source, req->body, req->body_len, record_id, sizeof(record_id))
+        : memory_runtime_ingest_lesson(ctx->memory_v3, source, req->body, req->body_len, record_id, sizeof(record_id));
     switch (status) {
     case MEMORY_EVOLVER_STORED:
     case MEMORY_EVOLVER_DUPLICATE:
-        http_resp_appendf(resp, "{\"ok\":true,\"record_id\":\"%s\",\"duplicate\":%s}",
-                          record_id, status == MEMORY_EVOLVER_DUPLICATE ? "true" : "false");
+    case MEMORY_EVOLVER_RETIRED:
+        http_resp_appendf(resp, "{\"ok\":true,\"record_id\":\"%s\",\"duplicate\":%s%s}",
+                          record_id, status == MEMORY_EVOLVER_STORED ? "false" : "true",
+                          revoke || status == MEMORY_EVOLVER_RETIRED ? ",\"deprecated\":true" : "");
         break;
     case MEMORY_EVOLVER_INVALID:
         resp->status = 400;
@@ -3816,10 +3821,12 @@ static int h_trace_history(const http_request *req, http_response *resp, void *u
     return 0;
 }
 
-static int trace_page_query(const char *query, char after[TASKLOG_TRACE_CURSOR_MAX], unsigned *limit) {
-    int seen_after = 0, seen_limit = 0;
+static int trace_page_query(const char *query, char after[TASKLOG_TRACE_CURSOR_MAX], unsigned *limit,
+                            unsigned *version) {
+    int seen_after = 0, seen_limit = 0, seen_version = 0;
     after[0] = '\0';
     *limit = 100;
+    *version = 1;
     for (const char *p = query; p && *p;) {
         const char *end = strchr(p, '&');
         size_t len = end ? (size_t)(end - p) : strlen(p);
@@ -3841,6 +3848,10 @@ static int trace_page_query(const char *query, char after[TASKLOG_TRACE_CURSOR_M
                 return -1;
             *limit = count;
             seen_limit = 1;
+        } else if (len == 9 && memcmp(p, "version=", 8) == 0 && !seen_version &&
+                   (p[8] == '1' || p[8] == '2')) {
+            *version = (unsigned)(p[8] - '0');
+            seen_version = 1;
         } else {
             return -1;
         }
@@ -3859,10 +3870,10 @@ static int h_trace_history_page(const http_request *req, http_response *resp, vo
         return 0;
     }
     char after[TASKLOG_TRACE_CURSOR_MAX];
-    unsigned limit;
+    unsigned limit, version;
     char *page = NULL;
-    tasklog_trace_result result = trace_page_query(req->query, after, &limit) == 0
-        ? tasklog_trace_page(ctx->tasklog, after, limit, &page) : TASKLOG_TRACE_CURSOR_INVALID;
+    tasklog_trace_result result = trace_page_query(req->query, after, &limit, &version) == 0
+        ? tasklog_trace_page_version(ctx->tasklog, after, limit, version, &page) : TASKLOG_TRACE_CURSOR_INVALID;
     switch (result) {
     case TASKLOG_TRACE_PAGE_OK:
         http_resp_json(resp, page);
@@ -7619,6 +7630,7 @@ int api_attach(runtime_ctx *ctx) {
     http_server_route(ctx->http, "DELETE", "/v1/memory/summary", h_memory_summary, ctx);
     http_server_route(ctx->http, "GET", "/v1/memory", h_memory, ctx);
     http_server_route(ctx->http, "POST", "/v1/memory/evolution-lessons", h_memory_evolution_lesson, ctx);
+    http_server_route(ctx->http, "POST", "/v1/memory/evolution-lessons/revoke", h_memory_evolution_lesson, ctx);
     http_server_route(ctx->http, "GET", "/v1/blackboard", h_blackboard, ctx);
     http_server_route(ctx->http, "POST", "/v1/blackboard", h_blackboard_put, ctx);
     http_server_route(ctx->http, "GET", "/v1/agents", h_agents, ctx);

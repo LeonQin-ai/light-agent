@@ -20,6 +20,7 @@
 #include "runtime/manju_story.h"
 #include "runtime/manju_video.h"
 #include "llm/usage.h"
+#include "infra/trace.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -716,6 +717,7 @@ char *flow_progress_json(int64_t task_id) {
 typedef struct flow_job {
     runtime_ctx *ctx;
     int64_t task_id;
+    unsigned step_id;
     task *parent;
     const char *workspace;
     flow_node *nd;
@@ -1017,6 +1019,8 @@ static void flow_worker(void *arg) {
 
     flow_job *j = (flow_job *)arg;
     if(!j->task){j->rc=-1;j->out=xstrdup("Unable to prepare complete upstream context (allocation or context limit); no node actions executed.");flow_prog_node_mark(j->task_id,j->nd->id,FP_ERROR);return;}
+    int64_t node_span = trace_begin_task(j->ctx->trace, j->task_id, "workflow.step");
+    trace_span_context(j->ctx->trace, node_span, j->step_id, 0);
     http_set_cancel_check(flow_abort_requested,j->parent);
     flow_event(j->ctx, "execute", j->nd->id, j->nd->agent, j->task);
     flow_prog_node_mark(j->task_id, j->nd->id, FP_RUNNING);
@@ -1061,6 +1065,7 @@ static void flow_worker(void *arg) {
     if (r) {
         char *prompt = agent_pool_task_prompt(j->ctx->agents, j->nd->agent, j->task);
         reasoning_set_trace_task_id(r, j->task_id);
+        reasoning_set_trace_parent(r, node_span);
         reasoning_set_completion_prompt(r,j->nd->task);
         reasoning_set_abort_parent(r,j->parent);
         flow_prog_node_attach(j->task_id, j->nd->id, r);
@@ -1099,6 +1104,7 @@ finish:
     http_set_cancel_check(NULL,NULL);
     if (j->parent && task_should_abort(j->parent))
         j->rc = j->parent->cancel_flag ? -3 : -4;
+    trace_end(j->ctx->trace, node_span, j->rc == 0 ? 1 : -1);
     if(j->result_path) {
         strbuf full;strbuf_init(&full);
         strbuf_appendf(&full,"# Flow node %s (%s)\n\nExecution workspace: %s\n\n## Original instruction\n%s\n\n## Resolved instruction and upstream context\n%s\n\n## Result (%s)\n%s",
@@ -1279,6 +1285,7 @@ int flow_run(runtime_ctx *ctx, const char *dag_json, int64_t task_id, char **ans
             jobs[i].parent = parent;
             jobs[i].workspace=parent && parent->workspace?parent->workspace:ctx->workspace;
             jobs[i].task_id = task_id;
+            jobs[i].step_id = (unsigned)i + 1;
             jobs[i].nd = &d->nodes[i];
             jobs[i].task=tasks[i];
             if(ctx->state_root && task_id>=0) {

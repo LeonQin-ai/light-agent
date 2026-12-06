@@ -31,11 +31,15 @@ int memory_runtime_learn(memory_runtime *rt, const char *scope,
 typedef enum {
     MEMORY_EVOLVER_STORED = 0,
     MEMORY_EVOLVER_DUPLICATE,
+    MEMORY_EVOLVER_RETIRED,
     MEMORY_EVOLVER_INVALID,
     MEMORY_EVOLVER_CONFLICT,
     MEMORY_EVOLVER_UNAVAILABLE
 } memory_evolver_status;
 memory_evolver_status memory_runtime_ingest_lesson(memory_runtime *rt, const char *source, const char *json,
+                                                    size_t len, char *record_id, size_t record_id_cap);
+/* Persist an irreversible retirement, even if the original import has not arrived. */
+memory_evolver_status memory_runtime_revoke_lesson(memory_runtime *rt, const char *source, const char *json,
                                                     size_t len, char *record_id, size_t record_id_cap);
 
 int memory_runtime_count(memory_runtime *rt);

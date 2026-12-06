@@ -46,6 +46,9 @@ typedef enum {
     TASKLOG_TRACE_PAGE_ERROR
 } tasklog_trace_result;
 tasklog_trace_result tasklog_trace_page(tasklog *tl, const char *after, unsigned limit, char **page);
+/* V2 uses the same cursor and shows only a bounded allowlist of span metadata. */
+tasklog_trace_result tasklog_trace_page_version(tasklog *tl, const char *after, unsigned limit,
+                                                unsigned version, char **page);
 /* Complete session history, retaining the latest transition of each task. */
 char *tasklog_session_json(tasklog *tl,const char *session);
 /* Compact latest status per session; cached after one journal scan. */

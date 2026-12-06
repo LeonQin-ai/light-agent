@@ -19,6 +19,7 @@ BINARY = Path(os.environ.get("COA_EVOLVER_TEST_BINARY", BACKEND / "build" /
 PRODUCER_TOKEN = "dedicated-evolver-lesson-transport-token"
 GENERAL_TOKEN = "general-light-agent-fixture-api-key"
 ENDPOINT = "/v1/memory/evolution-lessons"
+REVOKE = ENDPOINT + "/revoke"
 
 
 def call(port, path, *, token=GENERAL_TOKEN, body=None):
@@ -36,13 +37,13 @@ def call(port, path, *, token=GENERAL_TOKEN, body=None):
 
 
 @contextmanager
-def server(state, *, enabled, producer_token=PRODUCER_TOKEN):
+def server(state, *, enabled, producer_token=PRODUCER_TOKEN, source="test-evolver"):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     env = dict(os.environ)
     env.pop("COA_EVOLVER_LESSON_TOKEN", None)
-    env["COA_EVOLVER_LESSON_SOURCE"] = "test-evolver"
+    env["COA_EVOLVER_LESSON_SOURCE"] = source
     if enabled:
         env["COA_EVOLVER_LESSON_TOKEN"] = producer_token
     log = state / "evolver-test.log"
@@ -71,6 +72,53 @@ def server(state, *, enabled, producer_token=PRODUCER_TOKEN):
 
 @unittest.skipUnless(BINARY.is_file(), "build Light Agent or set COA_EVOLVER_TEST_BINARY")
 class EvolverLessonsTest(unittest.TestCase):
+    def test_revocation_is_authenticated_idempotent_and_durable(self):
+        lesson = {
+            "run_id": "73", "category": "timeout", "source_traces": ["trace-a", "trace-b"],
+            "historical_result": {"category": "timeout", "observed": 4, "recovered": 4},
+        }
+        retire = {"run_id": lesson["run_id"]}
+        def send(port, path, body):
+            return call(port, path, token=PRODUCER_TOKEN, body=body)
+
+        with tempfile.TemporaryDirectory(prefix="coa-evolver-revoke-") as directory:
+            state = Path(directory)
+            (state / "light-agent.json").write_text(json.dumps({"auth.key": GENERAL_TOKEN}), encoding="utf-8")
+            records = state / "memory" / "records"
+            with server(state, enabled=False) as port:
+                self.assertEqual(send(port, REVOKE, retire)[0], 404)
+            with server(state, enabled=True) as port:
+                self.assertEqual(call(port, REVOKE, body=retire)[0], 401)
+                for bad in (b'{"run_id":"73\\u0000"}', {"run_id": 73}, {"run_id": "073"},
+                            {"run_id": "73", "unknown": True}):
+                    self.assertEqual(send(port, REVOKE, bad)[0], 400)
+                code, stored = send(port, ENDPOINT, lesson)
+                self.assertEqual(code, 200, stored)
+                record = records / (stored["record_id"] + ".md")
+                original = record.read_text(encoding="utf-8").split("\n---\n", 1)[1]
+                retired = {"ok": True, "record_id": stored["record_id"], "deprecated": True, "duplicate": False}
+                self.assertEqual(send(port, REVOKE, retire), (200, retired))
+                header, content = record.read_text(encoding="utf-8").split("\n---\n", 1)
+                self.assertIn("status: deprecated", header)
+                self.assertIn("version: 2", header)
+                self.assertEqual(content, original)
+                repeated = dict(retired, duplicate=True)
+                self.assertEqual(send(port, REVOKE, retire), (200, repeated))
+                self.assertEqual(send(port, ENDPOINT, lesson), (200, repeated))
+                code, advanced = send(port, REVOKE, {"run_id": "74"})
+                self.assertEqual(code, 200, advanced)
+                self.assertTrue(advanced["deprecated"])
+                self.assertFalse(advanced["duplicate"])
+            with server(state, enabled=True, source="other-producer") as port:
+                code, other = send(port, ENDPOINT, lesson)
+                self.assertEqual(code, 200, other)
+                self.assertNotEqual(other["record_id"], stored["record_id"])
+                self.assertIn("status: verified", (records / (other["record_id"] + ".md")).read_text(encoding="utf-8"))
+            with server(state, enabled=True) as port:
+                self.assertEqual(send(port, REVOKE, retire), (200, repeated))
+                self.assertEqual(send(port, ENDPOINT, dict(lesson, run_id="74")), (200, dict(advanced, duplicate=True)))
+            self.assertIn("status: deprecated", (records / (advanced["record_id"] + ".md")).read_text(encoding="utf-8"))
+
     def test_native_import_is_authorized_idempotent_and_durable(self):
         lesson = {
             "run_id": "27",

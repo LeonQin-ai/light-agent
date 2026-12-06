@@ -2677,7 +2677,7 @@ static const char web_index_html[] =
     "\n"
     "function evolutionDailyDetails(daily){\n"
     "  if(!daily) return '<section class=\"card\"><h2>每日自动评估</h2><p class=\"evolution-caption\">还没有每日评估记录。</p></section>';\n"
-    "  const outcomes = {pending:'进行中',promoted:'已采用新的学习策略',unchanged:'沿用当前学习策略',insufficient_fresh_evidence:'新样本不足，沿用当前学习策略',frozen:'学习策略更新已暂停',stale_baseline:'评估期间学习策略已变更',rejected:'候选学习策略未通过评估',cancelled:'已取消'};\n"
+    "  const outcomes = {pending:'进行中',promoted:'已采用新的学习策略',unchanged:'沿用当前学习策略',insufficient_fresh_evidence:'新样本不足，沿用当前学习策略',frozen:'学习策略更新已暂停',stale_baseline:'评估期间学习策略已变更',rejected:'候选学习策略未通过评估',cancelled:'已取消',failed:'运行失败，已保存过程记录'};\n"
     "  const holdout = daily.holdout?.observed > 0 ? `<p class=\"evolution-caption\">历史回放：${esc(daily.holdout.recovered)} / ${esc(daily.holdout.observed)} 条同类失败可恢复。</p>` : '';\n"
     "  const times = [evolutionTime(daily.started_at), evolutionTime(daily.finished_at)].filter(Boolean).join(' → ');\n"
     "  const steps = daily.stages_total > 0 ? `<progress value=\"${esc(daily.stages_completed)}\" max=\"${esc(daily.stages_total)}\" aria-label=\"每日评估已完成阶段\"></progress>\n"
