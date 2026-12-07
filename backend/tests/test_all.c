@@ -16,6 +16,7 @@
 #include "action/tools.h"
 #include "tx/tx.h"
 #include "llm/llm.h"
+#include "../src/llm/openai_internal.h"
 #include "retrieval/engine.h"
 #include "cognition/blackboard.h"
 #include "runtime/agent.h"
@@ -8847,6 +8848,51 @@ static void stream_accum(const char *delta, void *ud) {
     strbuf_append(sb, delta);
 }
 
+static void test_openai_deepseek_request(void) {
+    section("Official DeepSeek Flash native tool request policy");
+    static const char tools[] = "[{\"type\":\"function\",\"function\":{\"name\":\"evolved_workflow\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]";
+    static const struct {
+        const char *base, *model, *catalog, *requested_effort;
+        const char *thinking, *reasoning_effort;
+    } profiles[] = {
+        {"https://api.deepseek.com/v1", "deepseek-flash", tools, NULL, "disabled", NULL},
+        {"https://api.deepseek.com", "deepseek-flash", tools, "", "disabled", NULL},
+        {"https://api.deepseek.com/v1", "deepseek-flash", tools, "high", "enabled", "high"},
+        {"https://api.deepseek.com/v1", "deepseek-flash", tools, "none", "disabled", NULL},
+        {"https://api.deepseek.com/v1", "deepseek-flash", NULL, NULL, NULL, NULL},
+        {"https://api.deepseek.com/v1", "deepseek-flash", "[]", NULL, NULL, NULL},
+        {"https://api.deepseek.com/v1", "deepseek-flash", "{}", NULL, NULL, NULL},
+        {"https://api.deepseek.com/v1", "deepseek-v4-pro", tools, NULL, NULL, NULL},
+        {"https://api.deepseek.com/other", "deepseek-flash", tools, NULL, NULL, NULL},
+        {"https://api.deepseek.com.proxy.invalid/v1", "deepseek-flash", tools, NULL, NULL, NULL},
+        {"https://proxy.invalid/v1", "deepseek-flash", tools, "high", NULL, "high"},
+    };
+    for (size_t i = 0; i < sizeof profiles / sizeof *profiles; ++i) {
+        llm *route = llm_create("openai", profiles[i].base, NULL, profiles[i].model);
+        CHECK(route != NULL);
+        if (!route)
+            continue;
+        llm_request req = {.temperature = -1, .tools_json = profiles[i].catalog,
+                           .reasoning_effort = profiles[i].requested_effort};
+        char *body = openai_request_json(&req, route, i == 1);
+        cJSON *json = cJSON_Parse(body);
+        CHECK(cJSON_IsObject(json));
+        const cJSON *thinking = cJSON_GetObjectItemCaseSensitive(json, "thinking");
+        const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(thinking, "type"));
+        const char *effort = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "reasoning_effort"));
+        CHECK(profiles[i].thinking ? type && !strcmp(type, profiles[i].thinking) : thinking == NULL);
+        CHECK(profiles[i].reasoning_effort ? effort && !strcmp(effort, profiles[i].reasoning_effort) : effort == NULL);
+        if (profiles[i].catalog == tools) {
+            const char *choice = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "tool_choice"));
+            CHECK(choice && !strcmp(choice, "auto"));
+        }
+        cJSON_Delete(json);
+        free(body);
+        llm_destroy(route);
+    }
+}
+
 static void test_llm_adapters_http(void) {
     section("llm_adapters_http");
     /* A transport failure must tell the user which stage failed. The old
@@ -11140,6 +11186,10 @@ int main(int argc, char **argv) {
         test_usage(); test_usage_concurrent_agents(); test_llm_adapters_http();
         printf("\n%d passed, %d failed\n", g_pass, g_fail); return g_fail ? 1 : 0;
     }
+    if (argc==2 && !strcmp(argv[1],"--openai-request")) {
+        test_openai_deepseek_request();
+        printf("\n%d passed, %d failed\n", g_pass, g_fail); return g_fail ? 1 : 0;
+    }
     if(argc==2 && !strcmp(argv[1],"--journal")) {
         test_tasklog(); printf("%d passed, %d failed\n",g_pass,g_fail); return g_fail?1:0;
     }
@@ -11312,6 +11362,7 @@ int main(int argc, char **argv) {
     test_provider_model_context_metadata();
     test_catalog_skills_run();
     test_audit();
+    test_openai_deepseek_request();
     test_llm_adapters_http();
     test_selected_model_routing();
     test_model_probe_lifecycle();
