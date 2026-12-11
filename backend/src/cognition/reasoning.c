@@ -271,6 +271,7 @@ struct reasoning {
     int unresolved_failed_tool_count;
     int unresolved_failed_tools_overflow;
     int tool_fail_aborted;
+    int round_shell_recovery_failed;
     ssh_run_auth ssh_auth;
     int run_mutated; /* successful effects retained; independent of UI step cap */
     uint64_t search_seen[512]; /* successful read-only discoveries in this run */
@@ -3729,6 +3730,18 @@ static void delegate_worker(void *arg) {
     }
 }
 
+/* The transaction path prefixes this tool's output with [shell]. These
+ * PowerShell diagnostic IDs are printed even in localized environments. */
+static int shell_recovery_failure(const char *output) {
+    if (!strncmp(output, "[shell] ", 8)) output += 8;
+    if (!strncmp(output, "[timeout] ", 10) ||
+        strstr(output, "shell: powershell mode requires raw script text") == output ||
+        strstr(output, "shell: invalid PowerShell command") == output)
+        return 1;
+    return !strncmp(output, "exit code ", 10) &&
+        (strstr(output, "ParserError") || strstr(output, "CommandNotFoundException"));
+}
+
 static int h_act(state_machine *sm, void *ud, const char *input, char **out) {
     reasoning *r = ud;
     strbuf b;
@@ -4306,10 +4319,12 @@ static int h_act(state_machine *sm, void *ud, const char *input, char **out) {
         if (rc != 0) {
             r->all_actions_ok = 0;
             r->run_had_action_failure = 1;
+            const char *failure = full_step_out ? full_step_out : step_out;
+            if (r->gate_mode && !strcmp(r->actions[i].tool, "shell") && shell_recovery_failure(failure))
+                r->round_shell_recovery_failed = 1;
             /* The failure ledger must keep the complete tool error, not the
              * 240-byte step preview that cut messages mid-sentence. */
-            note_failed_tool(r, r->actions[i].tool, r->actions[i].args_json,
-                             full_step_out ? full_step_out : step_out);
+            note_failed_tool(r, r->actions[i].tool, r->actions[i].args_json, failure);
             free(full_step_out);
             strbuf_appendf(&b, "[%s] FAILED\n", r->actions[i].tool);
             log_warn("reasoning: action '%s' failed", r->actions[i].tool);
@@ -5909,6 +5924,7 @@ int reasoning_run_ex(reasoning *r, const char *session_id, const char *prompt, c
     char *truncated_prefix = NULL;
     int synthesized = 0; /* fallback answer may describe an incomplete run */
     int no_progress_rounds = 0, cycle_reads = 0, cycle_nudged = 0, cycle_aborted = 0;
+    int shell_recovery_rounds = 0, shell_recovery_stopped = 0;
 restart_planning:
     completion_grace=0;
     for (r->round_idx = 1; r->round_idx <= r->max_rounds ||
@@ -5957,6 +5973,7 @@ restart_planning:
             r->grep_path_n = 0;
             search_only_rounds = 0;
             no_progress_rounds = cycle_reads = cycle_nudged = cycle_aborted = 0;
+            shell_recovery_rounds = shell_recovery_stopped = 0;
             no_action_rounds = no_action_stalled = 0;
             contract_rounds_without_progress = contract_stopped = 0;
             r->observation_seen_n = 0;
@@ -5972,10 +5989,20 @@ restart_planning:
         free(result);
         result = NULL;
         r->round_new_observations = r->round_repeat_reads = 0;
+        r->round_shell_recovery_failed = 0;
         st = state_machine_run(r->sm, prompt, &result);
         usage_book_round(r);
         if (run_aborted(r)) { st = ST_FAILED; break; }
-        if (r->tool_fail_aborted || r->ssh_auth.retry_error) {
+        if (r->round_new_observations) {
+            shell_recovery_rounds = 0;
+        } else if (r->round_shell_recovery_failed) {
+            shell_recovery_rounds++;
+            if (shell_recovery_rounds == 2)
+                round_log_append(r, "[system] Shell 命令反复失败，尚无新增工具证据。改用直接文件工具或单条可验证的原生命令，避免再次包装同一命令。仍受阻时报告实际错误。");
+            if (shell_recovery_rounds >= 3)
+                shell_recovery_stopped = 1;
+        }
+        if (r->tool_fail_aborted || r->ssh_auth.retry_error || shell_recovery_stopped) {
             round_log_append(r, result && *result ? result : "(tool failed repeatedly)");
             obs_log_append(r, result && *result ? result : "(tool failed repeatedly)");
             st = ST_FAILED; /* do not report an incomplete task as completed */
@@ -6339,7 +6366,7 @@ restart_planning:
      * transcript. Without this, a stage failure on the LAST round skipped
      * synthesis entirely (the old `st == ST_DONE` guard) and the caller
      * received the raw round log with no answer at all. */
-    if (!contract_stopped && !completion_grace && !r->ssh_auth.retry_error &&
+    if (!contract_stopped && !completion_grace && !r->ssh_auth.retry_error && !shell_recovery_stopped &&
         !run_aborted(r) && !(fail_aborted && r->last_model_error[0]) &&
         !final_text && r->round_log_len > 0 && r->llm) {
         r->prog_tool[0] = 0;
@@ -6393,7 +6420,7 @@ restart_planning:
     int timed_out = !cancelled && run_aborted(r);
     if(!cancelled&&!timed_out&&!contract_stopped&&!r->gate_mode&&
        (r->file_equalities||r->acceptance||r->acceptance_invalid||r->report_format))verify_completion_files(r,NULL);
-    if(stalled || synthesized || fail_aborted || r->tool_fail_aborted || r->ssh_auth.retry_error ||
+    if(stalled || synthesized || fail_aborted || r->tool_fail_aborted || r->ssh_auth.retry_error || shell_recovery_stopped ||
        r->file_checks_failed || r->acceptance_invalid ||
        (!r->gate_mode && required_pending_reads(r)) ||
        blocking_failed_tools(r)>0 || (r->unresolved_failed_tools_overflow && !r->gate_mode))unfinished=1;
@@ -6457,6 +6484,9 @@ restart_planning:
         }
         if (r->ssh_auth.retry_error) {
             strbuf_appendf(&out, "\n%s", r->ssh_auth.retry_error);
+            explained=1;
+        } else if (shell_recovery_stopped) {
+            strbuf_append(&out,"\n原因：快速模式下已有三轮 Shell 命令超时、无法解析或找不到命令，期间没有新增证据。已停止重复执行并保留工具记录。");
             explained=1;
         } else if (r->tool_fail_aborted) {
             strbuf_append(&out,"\n原因：相同工具连续失败3次；请查看最后一次失败的工具结果，修正参数或环境后恢复任务。");

@@ -812,6 +812,27 @@ static void test_memory(void) {
 }
 
 /* ---------- snapshot + tx + tools ---------- */
+#ifdef _WIN32
+static void test_windows_shell_routing(void) {
+    section("Windows PowerShell routing");
+    tool_registry *registry = tool_registry_new();
+    tool_register_builtins(registry);
+    tool_result *launcher = tool_execute(registry, "shell",
+        "{\"command\":\"powershell -NoProfile -NonInteractive -Command \\\"$items=@('first','second'); foreach ($item in $items) { Write-Output $item }\\\"\"}", NULL);
+    CHECK(launcher && launcher->ok && strstr(launcher->output, "first") && strstr(launcher->output, "second"));
+    tool_result_free(launcher);
+    tool_result *failure = tool_execute(registry, "shell",
+        "{\"shell\":\"powershell\",\"command\":\"Write-Error 'expected failure'; Write-Output 'should-not-run'\"}", NULL);
+    CHECK(failure && !failure->ok && strstr(failure->output, "expected failure"));
+    tool_result_free(failure);
+    tool_result *handled = tool_execute(registry, "shell",
+        "{\"shell\":\"powershell\",\"command\":\"Write-Error 'handled' -ErrorAction SilentlyContinue; Write-Output 'continued'\"}", NULL);
+    CHECK(handled && handled->ok && strstr(handled->output, "continued"));
+    tool_result_free(handled);
+    tool_registry_free(registry);
+}
+#endif
+
 static void test_snapshot_tx(void) {
     section("snapshot+tx");
     /* stale state from a previous run (committed file) would be pre-captured as
@@ -855,6 +876,7 @@ static void test_snapshot_tx(void) {
     tool_result_free(bad_profile);
 
 #if defined(_WIN32)
+    test_windows_shell_routing();
     /* Issue #56: SSH must use cmd syntax even when the general shell selects
      * Git Bash. The native runner must preserve the command's exit code. */
     proc_result *native = proc_run_native_in("exit /b 7", 3000, NULL);
@@ -2929,6 +2951,79 @@ static void test_failed_script_recovery_guidance(void) {
         reasoning_free(r);
     }
     tool_registry_free(reg);
+}
+
+typedef struct shell_recovery_fixture {
+    int model_calls, shell_calls, saw_guidance, evidence, ordinary_failure;
+} shell_recovery_fixture;
+
+static int shell_recovery_chat(llm *self, const llm_request *req, llm_response *resp) {
+    shell_recovery_fixture *f = self->impl;
+    for (size_t i = 0; i < req->num_messages; i++)
+        if (req->messages[i].content && strstr(req->messages[i].content, "Shell 命令反复失败"))
+            f->saw_guidance = 1;
+    char plan[180];
+    int call = ++f->model_calls;
+    if (f->evidence && call == 3)
+        resp->content = xstrdup("[{\"tool\":\"fixture_shell_fact\",\"args\":{}}]");
+    else if (call <= 5) {
+        snprintf(plan, sizeof(plan), "[{\"tool\":\"shell\",\"args\":{\"command\":\"fixture-command-%d\"}}]", call);
+        resp->content = xstrdup(plan);
+    } else
+        resp->content = xstrdup("Collected a new fact from the alternate tool.");
+    return resp->content ? 0 : -1;
+}
+
+static tool_result *shell_recovery_execute(const tool *self, const tool_ctx *ctx, const char *args) {
+    (void)ctx; (void)args;
+    shell_recovery_fixture *f = self->ud;
+    static const char *failures[] = {
+        "[timeout] command exceeded time limit", "exit code 1\nCategoryInfo: ParserError",
+        "exit code 1\nFullyQualifiedErrorId: CommandNotFoundException",
+    };
+    int call = f->shell_calls++;
+    return tool_result_new(0, f->ordinary_failure ? "exit code 7\nvalidation did not pass" : failures[call % 3]);
+}
+
+static tool_result *shell_recovery_fact(const tool *self, const tool_ctx *ctx, const char *args) {
+    (void)self; (void)ctx; (void)args;
+    return tool_result_new(1, "Independently verified a new fact");
+}
+
+static void test_fast_shell_recovery(void) {
+    section("Fast shell recovery stops only on classified failures without fresh evidence");
+    static const llm_vtable vt = {.chat = shell_recovery_chat};
+    for (int mode = 0; mode < 4; mode++) {
+        shell_recovery_fixture f = {.evidence = mode == 1, .ordinary_failure = mode == 3};
+        llm provider = {.vt = &vt, .provider = "fixture", .model = "fixture", .impl = &f};
+        tool_registry *reg = tool_registry_new();
+        CHECK(reg != NULL);
+        if (!reg) continue;
+        tool shell = {"shell", "isolated shell fixture", NULL, 0, shell_recovery_execute, &f};
+        tool fact = {"fixture_shell_fact", "alternate evidence fixture", NULL, 0, shell_recovery_fact, NULL};
+        CHECK(tool_register(reg, &shell) == 0 && tool_register(reg, &fact) == 0);
+        reasoning_config cfg = {.llm = &provider, .tools = reg, .max_rounds = 7, .gate_simple = mode != 2};
+        reasoning *r = reasoning_new(&cfg);
+        CHECK(r != NULL);
+        if (r) {
+            char *answer = NULL;
+            int rc = reasoning_run(r, "Verify the workspace result", &answer);
+            if (mode == 0) {
+                CHECK(rc != 0 && f.model_calls == 3 && f.shell_calls == 3 && f.saw_guidance);
+                CHECK(answer && strstr(answer, "已有三轮 Shell 命令"));
+                char *steps = reasoning_steps_json(r);
+                CHECK(steps && strstr(steps, "CommandNotFoundException"));
+                free(steps);
+            } else {
+                CHECK(f.shell_calls >= 4 && answer && !strstr(answer, "已有三轮 Shell 命令"));
+                if (mode == 1) CHECK(f.model_calls >= 6 && f.saw_guidance);
+                else CHECK(!f.saw_guidance);
+            }
+            free(answer);
+            reasoning_free(r);
+        }
+        tool_registry_free(reg);
+    }
 }
 
 typedef struct unresolved_tool_fixture { int model_calls, tool_calls, retry; } unresolved_tool_fixture;
@@ -10950,6 +11045,11 @@ static void test_evolver_native_retry(void) {
 
 int main(int argc, char **argv) {
 #ifdef _WIN32
+    if (argc == 2 && !strcmp(argv[1], "--windows-shell-routing")) {
+        test_windows_shell_routing();
+        printf("%d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--evolver-native-retry")) {
         test_evolver_native_retry();
         printf("%d passed, %d failed\n", g_pass, g_fail);
@@ -11213,6 +11313,10 @@ int main(int argc, char **argv) {
         test_planner_dsml(); test_failed_script_recovery_guidance(); test_rate_limit_stops_without_retry(); test_transport_failure_stops_after_recovery(); test_git_empty_args_checks_status(); test_planner();
         printf("%d passed, %d failed\n",g_pass,g_fail); return g_fail ? 1:0;
     }
+    if (argc==2 && !strcmp(argv[1],"--fast-shell-recovery")) {
+        test_fast_shell_recovery();
+        printf("%d passed, %d failed\n",g_pass,g_fail); return g_fail ? 1:0;
+    }
     if (argc==2 && !strcmp(argv[1],"--action-failure-status")) {
         test_unresolved_action_failure_cannot_report_done();
         test_failure_ledger_keeps_full_error();
@@ -11272,6 +11376,7 @@ int main(int argc, char **argv) {
     test_incomplete_run_memory_gate();
     test_llm_caps_cancel();
     test_cross_round_progress();
+    test_fast_shell_recovery();
     test_unresolved_action_failure_cannot_report_done();
     test_failure_ledger_keeps_full_error();
     test_rate_limit_stops_without_retry();
