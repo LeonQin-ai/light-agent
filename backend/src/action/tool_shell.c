@@ -105,7 +105,7 @@ static int is_powershell_launcher(const char *command) {
 static char *powershell_command(const char *utf8) {
     static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     strbuf script;strbuf_init(&script);
-    strbuf_append(&script,"$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$env:PYTHONIOENCODING='utf-8';");
+    strbuf_append(&script,"$ProgressPreference='SilentlyContinue';$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$env:PYTHONIOENCODING='utf-8';\n");
     strbuf_append(&script,utf8);
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, script.buf, -1, NULL, 0);
     if (n <= 0 || n > 12000) {strbuf_free(&script);return NULL;}
@@ -196,6 +196,12 @@ static tool_result *shell_exec_impl(const tool *self, const tool_ctx *ctx, const
             return tool_result_new(0, "shell: shell must be auto, cmd or powershell");
         }
     }
+#if defined(_WIN32)
+    /* Git Bash expands $variables in a leading PowerShell launcher's
+     * -Command argument. Pass the launcher through Windows quoting instead. */
+    if (!native_shell && is_powershell_launcher(command_text))
+        native_shell = 1;
+#endif
     pr = native_shell
         ? proc_run_native_in(command_text, timeout_ms, ctx ? ctx->workspace : NULL)
         : proc_run_in(command_text, timeout_ms, ctx ? ctx->workspace : NULL);
@@ -252,7 +258,7 @@ static tool_result *shell_exec(const tool *self, const tool_ctx *ctx, const char
 const tool *tool_shell(void) {
     static const tool t = {
         "shell",
-        "Run a command and capture stdout+stderr. For file generation/modification, declare affected output file paths in outputs so verified artifact changes count as progress even if stdout repeats. Omit outputs for read-only checks. On Windows shell=powershell accepts raw PowerShell SCRIPT text (variables and pipelines supported); do not wrap it in powershell/pwsh -Command. For a complete executable launcher command use shell=cmd. Omit shell for auto.",
+        "Run a command and capture stdout+stderr. On Windows use shell=powershell with raw PowerShell script text for cmdlets, variables and pipelines. Do not wrap that script in powershell -Command or cmd /c. PowerShell errors stop the script unless explicitly handled. Use shell=cmd for CMD syntax. For file changes, declare affected file paths in outputs so actual artifact changes count as progress. Omit outputs for read-only checks.",
         "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"shell\":{\"type\":\"string\"},\"outputs\":{\"type\":\"array\",\"maxItems\":16,\"items\":{\"type\":\"string\"},\"description\":\"Output file paths changed by this command, used to verify actual artifact progress\"}}"
         "}",
         1,
