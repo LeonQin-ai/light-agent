@@ -38,19 +38,28 @@ int windows_ps_launcher(const char *command) {
     return executable(command, "powershell") || executable(command, "pwsh");
 }
 
-/* Discover the actual command names once, lazily. This is a fixed metadata
- * query: the submitted text is never interpolated or executed as a probe.
- * Get-Command with no name filter lists available modules without importing
- * individual commands. Keep the newline-delimited list for this process. */
+/* Discover names once, without interpolating any submitted script. Restrict
+ * module discovery to the system installation. Cold module analysis on a
+ * fresh host can take seconds, so flush the core names before enumeration. */
 static INIT_ONCE catalog_once = INIT_ONCE_STATIC_INIT;
 static char *ps_names;
 
 static BOOL CALLBACK load_catalog(PINIT_ONCE once, PVOID param, PVOID *context) {
     (void)once; (void)param; (void)context;
     proc_result *r = proc_run_windows_shell_in(
-        "-Command \"(Get-Command -CommandType Cmdlet,Function -ErrorAction SilentlyContinue).Name\"",
-        5000, NULL, WIN_SHELL_POWERSHELL);
-    if (r && !r->timed_out && !r->exit_code && r->output && *r->output) {
+        "-Command \"$env:PSModulePath=$PSHOME+'\\Modules';"
+        "Import-Module Microsoft.PowerShell.Management,Microsoft.PowerShell.Utility,CimCmdlets -ErrorAction SilentlyContinue;"
+        "(Get-Command -ListImported -CommandType Cmdlet,Function).Name;"
+        "[Console]::Out.Flush();"
+        "(Get-Command -CommandType Cmdlet,Function -ErrorAction SilentlyContinue).Name\"",
+        3000, NULL, WIN_SHELL_POWERSHELL);
+    if (r && r->output && r->timed_out) {
+        /* A timeout can truncate the final name. Keep complete lines only. */
+        char *last = strrchr(r->output, '\n');
+        if (last) *last = 0;
+        else *r->output = 0;
+    }
+    if (r && (r->timed_out || !r->exit_code) && r->output && *r->output) {
         ps_names = r->output;
         r->output = NULL;
     }
@@ -66,7 +75,7 @@ static int cmdlet(const char *p) {
     const char *end = identifier_end(dash + 1);
     if (*end && !isspace((unsigned char)*end) && !strchr(";|)}", *end)) return 0;
     if (!InitOnceExecuteOnce(&catalog_once, load_catalog, NULL, NULL) || !ps_names)
-        return isupper((unsigned char)*p) && isupper((unsigned char)dash[1]);
+        return 0; /* no evidence, keep the configured default */
     size_t len = (size_t)(end - p);
     for (const char *name = ps_names; *name;) {
         size_t n = strcspn(name, "\r\n");
