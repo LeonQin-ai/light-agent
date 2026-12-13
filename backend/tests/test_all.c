@@ -847,6 +847,8 @@ static void test_windows_shell_routing(void) {
         {"powershell -NoProfile -Command 'Write-Output $HOME' | sed -n 1p", WIN_SHELL_BASH},
         {"# Bash text: echo $HOME\n $n = 1; $n++", WIN_SHELL_POWERSHELL},
         {"get-childitem | select-object -First 1", WIN_SHELL_POWERSHELL},
+        {"Write-Output 'raw' | ForEach-Object { $_.ToUpper() }", WIN_SHELL_POWERSHELL},
+        {"Write-Output 'long-script-ok'", WIN_SHELL_POWERSHELL},
         {"git status | ForEach-Object { $_.Trim() }", WIN_SHELL_POWERSHELL},
         {"[Console]::WriteLine('ok')", WIN_SHELL_POWERSHELL},
         {"foreach ($i in 1..2) { $i }", WIN_SHELL_POWERSHELL},
@@ -869,6 +871,7 @@ static void test_windows_shell_routing(void) {
         {"printf '%s' 'powershell -Command $env:HOME' # Get-ChildItem", WIN_SHELL_DEFAULT},
         {"git log --format=%h", WIN_SHELL_DEFAULT},
         {"git-lfs version", WIN_SHELL_DEFAULT},
+        {"git-lfs -V", WIN_SHELL_DEFAULT},
         {"get-nonexistentlightagentprogram --test", WIN_SHELL_DEFAULT},
         {"Test-LightAgentUnknownProgram --test", WIN_SHELL_DEFAULT},
         {"docker-compose version", WIN_SHELL_DEFAULT},
@@ -878,6 +881,9 @@ static void test_windows_shell_routing(void) {
         {"\v\f", WIN_SHELL_DEFAULT},
     };
     for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); ++i) {
+        /* The same cases must work before a catalog exists or if the
+         * PowerShell metadata query never returns on a cold Windows host. */
+        CHECK(windows_shell_syntax(cases[i].script) == cases[i].route);
         windows_shell route = windows_shell_auto(cases[i].script);
         if (route != cases[i].route) printf("  wrong shell for %s\n", cases[i].script);
         CHECK(route == cases[i].route);
