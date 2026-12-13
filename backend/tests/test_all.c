@@ -1690,6 +1690,22 @@ static void test_llm_mock(void) {
     }
     free(resp.content);
     free(resp.error);
+    const char *requests[] = {
+        "Summarize D:/repo-shell-main/flow/node.md",
+        "Summarize D:/command/history.md",
+        "Explain powershell syntax",
+        "D:/repo-shell-main/flow/node.md shell echo hello",
+        "command echo hello"
+    };
+    for (size_t i = 0; i < sizeof(requests) / sizeof(*requests); ++i) {
+        msgs[1].content = requests[i];
+        memset(&resp, 0, sizeof(resp));
+        CHECK(llm_chat(llm, &req, &resp) == 0);
+        CHECK(resp.content && (i < 3 ? !strstr(resp.content, "\"tool\":\"shell\"") :
+            strstr(resp.content, "\"command\":\"echo hello\"") != NULL));
+        free(resp.content);
+        free(resp.error);
+    }
     llm_destroy(llm);
 }
 

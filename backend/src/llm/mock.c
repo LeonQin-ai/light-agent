@@ -126,6 +126,18 @@ static char *extract_content(const char *msg) {
     return out;
 }
 
+/* In offline mode a workspace path or a program name can contain "shell"
+ * or "command". Only a standalone English marker introduces a command. */
+static const char *command_marker(const char *msg, const char *word) {
+    if (!isalpha((unsigned char)*word)) return strstr(msg, word);
+    size_t n = strlen(word);
+    for (const char *p = msg; (p = strstr(p, word)) != NULL; p += n) {
+        if ((p == msg || isspace((unsigned char)p[-1])) && isspace((unsigned char)p[n]))
+            return p;
+    }
+    return NULL;
+}
+
 /* Extract the argument that follows a command marker. Markers are checked in
  * priority order (longer/specific first) and the FIRST marker present wins;
  * a generic marker like "shell" must not win just because it appears later
@@ -138,7 +150,7 @@ static char *extract_command(const char *msg) {
     static const char *markers[] = {"执行命令", "运行命令", "执行 ",   "运行 ", "命令",
                                     "搜索",     "查找文件", "command", "shell"};
     for (size_t i = 0; i < sizeof(markers) / sizeof(char *); i++) {
-        const char *hit = strstr(msg, markers[i]);
+        const char *hit = command_marker(msg, markers[i]);
         if (hit) {
             best = hit + strlen(markers[i]);
             break;
@@ -481,7 +493,7 @@ static char *mock_respond(const char *msg,int *commentary) {
                      has_substr(msg, "创建") || has_substr(msg, "生成");
     int want_read = has_substr(msg, "读取") || has_substr(msg, "读 ") || has_substr(msg, "cat ") ||
                     has_substr(msg, "read ") || has_substr(msg, "查看文件");
-    want_shell = has_substr(msg, "命令") || has_substr(msg, "command") || has_substr(msg, "shell");
+    want_shell = has_substr(msg, "命令") || command_marker(msg, "command") || command_marker(msg, "shell");
     /* an explicit "execute this command" request wins over generic keywords
      * (e.g. "fsutil file createnew" contains "file" but is not a file op) */
     explicit_cmd = has_substr(msg, "执行命令") || has_substr(msg, "运行命令");
