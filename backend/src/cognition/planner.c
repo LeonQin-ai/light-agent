@@ -47,10 +47,7 @@ static const char *SYS_PROMPT =
     "End every task through complete_task(status=complete or blocked, requires_tools=false, answer). "
     "Conversation and explanations need no tools, but still use this completion declaration. "
     "Ordinary text is commentary and never a completion signal.\n"
-    "WINDOWS COMMANDS: On Windows, PowerShell commands MUST include \"shell\":\"powershell\"; "
-    "never send PowerShell syntax through shell auto-detection. For a simple machine/system status request, "
-    "use one concise PowerShell command that gathers the requested facts together, then answer from that result; "
-    "do not read project documentation or repeat equivalent probes.\n"
+    "For a simple system status request, gather the requested facts together and avoid equivalent probes.\n"
     "SOURCE READING: Directory listings are not source contents. For complete code reading, "
     "enumerate relevant first-party files and read their contents. Follow next_offset_bytes "
     "using offset_bytes until each file reaches end of file. A duplicate read warning "
@@ -83,10 +80,7 @@ static const char *SYS_PROMPT_TAIL =
     "(e.g. no dir:\".\" filler for git, no empty args:{} for mcp). "
     "Use complete_task(status=complete or blocked, requires_tools=false, answer) to end the task, "
     "including conversations and explanations. Plain text is commentary only.\n"
-    "WINDOWS COMMANDS: On Windows, PowerShell commands MUST include \"shell\":\"powershell\"; "
-    "never send PowerShell syntax through shell auto-detection. For a simple machine/system status request, "
-    "use one concise PowerShell command that gathers the requested facts together, then answer from that result; "
-    "do not read project documentation or repeat equivalent probes.\n"
+    "For a simple system status request, gather the requested facts together and avoid equivalent probes.\n"
     "EXAMPLES:\n"
     "  User: \"create a file named hello.txt with content world\"\n"
     "  -> [{\"tool\":\"file_write\",\"args\":{\"path\":\"hello.txt\",\"content\":\"world\"}}]\n"
@@ -137,7 +131,7 @@ static const char *SYS_NATIVE_TAIL=
     "complete_task without executing those examples. Genuine file operations require actual tool calls and verification. "
     "For a missing input path, discover its real location; for an explicitly requested new output file, create it "
     "rather than repeatedly reading the absent file. Read requested source scope and follow page offsets when needed. "
-    "On Windows explicitly select PowerShell for PowerShell syntax. Binary documents require extraction tools "
+    "Binary documents require extraction tools "
     "or appropriate Python libraries, not repeated raw text reads.\n"
     "IMAGE DELIVERY: If the user asks to see created, downloaded, or existing images, call file_read on each actual image file to attach a validated preview. "
     "In the final answer, put ![caption](path) directly below the related text using the exact file_read path. "
@@ -214,16 +208,12 @@ static char *build_catalog_prompt(const tool_registry *tools, struct skill_regis
         "after the requested content loads. Follow actual site pagination/scroll loading when needed. "
         "If a tool returns [full tool result saved], use its preview when sufficient and read only ranges needed for the current task; "
         "the full result remains available at that path. Read to EOF only when the user requires exhaustive coverage. Do not repeatedly navigate to the same page for missing text.\n");
-    /* The runtime may execute through Git-for-Windows bash even on Windows.
-     * Report the interpreter that will actually run, so the model's syntax
-     * matches it instead of writing cmd-only commands into bash (#274). */
+    /* Describe the fallback for commands with no distinctive syntax (#274). */
     {
         char shell_desc[128];
         proc_shell_describe(shell_desc, sizeof(shell_desc));
         strbuf_appendf(&b,
-            "Shell environment: %s. Use the matching syntax: POSIX (forward slashes, &&, $VAR, single quotes) "
-            "for bash/sh; cmd-only syntax (cd /d, %%VAR%%, dir /b, set VAR=) only when the backend is cmd.exe. "
-            "Do not mix the two. For file search use grep/glob, for file "
+            "Shell environment: %s by default. For file search use grep/glob, for file "
             "content use file_read paging. Use a direct command for simple text processing. For complex reusable processing, write a python file with file_write then run "
             "`python script.py`. Redirect output with > file when a tool result needs to become an artifact.\n",
             shell_desc);

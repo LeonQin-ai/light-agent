@@ -23,6 +23,10 @@ proc_result *proc_run_in(const char *cmd, int timeout_ms, const char *cwd);
 /* Run using the native Windows command interpreter even when the general
  * shell is configured as Bash. POSIX platforms use /bin/sh as usual. */
 proc_result *proc_run_native_in(const char *cmd, int timeout_ms, const char *cwd);
+/* Explicit Bash never falls back to a different interpreter. Windows uses
+ * Git Bash/MSYS2 and POSIX uses /bin/bash. Returns NULL if unavailable. */
+int proc_bash_available(void);
+proc_result *proc_run_bash_in(const char *cmd, int timeout_ms, const char *cwd);
 void proc_result_free(proc_result *r);
 
 /* Describe the interpreter that proc_run* actually uses, e.g.

@@ -3730,16 +3730,22 @@ static void delegate_worker(void *arg) {
     }
 }
 
-/* The transaction path prefixes this tool's output with [shell]. These
- * PowerShell diagnostic IDs are printed even in localized environments. */
+/* Match interpreter diagnostics, not generic nonzero program exits. The
+ * transaction path prefixes this tool's output with [shell]. */
 static int shell_recovery_failure(const char *output) {
     if (!strncmp(output, "[shell] ", 8)) output += 8;
     if (!strncmp(output, "[timeout] ", 10) ||
+        strstr(output, "shell: Bash unavailable.") == output ||
         strstr(output, "shell: powershell mode requires raw script text") == output ||
         strstr(output, "shell: invalid PowerShell command") == output)
         return 1;
-    return !strncmp(output, "exit code ", 10) &&
-        (strstr(output, "ParserError") || strstr(output, "CommandNotFoundException"));
+    if (strncmp(output, "exit code ", 10)) return 0;
+    if (strstr(output, "ParserError") || strstr(output, "CommandNotFoundException")) return 1;
+    const char *diagnostic = strchr(output, '\n');
+    if (!diagnostic || (strncmp(output, "exit code 127\n", 14) && strncmp(output, "exit code 2\n", 12)))
+        return 0;
+    return (strstr(diagnostic, "bash: ") || strstr(diagnostic, "bash.exe: ")) &&
+           (strstr(diagnostic, ": command not found") || strstr(diagnostic, ": syntax error"));
 }
 
 static int h_act(state_machine *sm, void *ud, const char *input, char **out) {
