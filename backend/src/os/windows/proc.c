@@ -3,6 +3,7 @@
 #endif
 #include "os/os_proc.h"
 #include "os/os_time.h"
+#include "os/windows_shell.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -14,138 +15,147 @@
 #include <fcntl.h>
 #include <io.h>
 
-/* Convert a Windows directory to its MSYS POSIX form so it can be prepended
- * to $PATH inside bash: "C:\Program Files\Git\usr\bin" -> "/c/Program Files/Git/usr/bin". */
-static void to_posix_dir(const char *win, char *out, size_t cap) {
-    size_t n = strlen(win);
-    if (n >= 2 && win[1] == ':') {
-        size_t o = 0;
-        if (cap > 3) {
-            out[o++] = '/';
-            out[o++] = (char)(win[0] | 0x20); /* drive letter -> lowercase */
-            for (size_t i = 2; i < n && o + 1 < cap; i++)
-                out[o++] = (win[i] == '\\') ? '/' : win[i];
-            out[o] = '\0';
-            return;
-        }
-    }
+static INIT_ONCE bash_once = INIT_ONCE_STATIC_INIT;
+static char bash_path[3 * MAX_PATH];
 
-    snprintf(out, cap, "%s", win);
+/* Probe Git for Windows and MSYS2 only. A plain lookup for bash.exe can
+ * find the WSL launcher. Check that Bash actually starts before caching it
+ * because incomplete installations can leave a broken executable (#274). */
+static int probe_bash(const wchar_t *base, const wchar_t *relative) {
+    wchar_t path[MAX_PATH], cmd[MAX_PATH + 32];
+    int n = swprintf(path, MAX_PATH, L"%ls%ls", base, relative);
+    if (n <= 0 || n >= MAX_PATH || GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES)
+        return 0;
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" -c \"exit 0\"", path);
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi = {0};
+    si.cb = sizeof(si);
+    if (!CreateProcessW(path, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+        return 0;
+    DWORD code = 1;
+    if (WaitForSingleObject(pi.hProcess, 5000) == WAIT_TIMEOUT)
+        TerminateProcess(pi.hProcess, 1);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0 && WideCharToMultiByte(CP_UTF8, 0, path, -1, bash_path, sizeof(bash_path), NULL, NULL);
 }
 
-/* Which quoting style the chosen backend needs for the embedded command. */
-typedef enum {
-    SH_QUOTED = 0, /* command sits inside a "..." argument
-                    * (bash -c "...", custom override) — inner
-                    * quotes need \" escaping */
-    SH_CMDLINE = 1 /* cmd.exe /s /c "..." — /s strips ONLY the
-                    * outer quotes, inner quotes pass through */
-} sh_kind;
-
-static wchar_t *utf8_to_wide(const char *s);
-static int shell_candidate_usable(const char *path);
-
-/* Choose the shell invocation format string (single %s = the command).
- * Honors SHELL override (e.g. "C:\\...\\bash.exe -c"), then probes for a
- * POSIX shell so POSIX commands (mkdir -p, cp, ls) work on Windows, and
- * finally falls back to cmd.exe. */
-static const char *shell_fmt_kind(sh_kind *kind) {
-    static char buf[768];
-    static int done = 0;
-    int nb = 0;
-
-    if (done) {
-        *kind = (strstr(buf, "cmd.exe /s /c") == buf) ? SH_CMDLINE : SH_QUOTED;
-        return buf;
+/* A portable Git can live outside the standard installation roots. Look up
+ * its cmd/bin directory via PATH, without searching the workspace first. */
+static void probe_git_on_path(void) {
+    wchar_t git[MAX_PATH], *filename;
+    DWORD size = GetEnvironmentVariableW(L"PATH", NULL, 0);
+    wchar_t *path = size ? malloc(size * sizeof(*path)) : NULL;
+    if (!path) return;
+    DWORD n = GetEnvironmentVariableW(L"PATH", path, size);
+    if (!n || n >= size) {
+        free(path);
+        return;
     }
-
-    done = 1;
-    *kind = SH_QUOTED;
-    const char *override = getenv("COA_SHELL");
-    if (override && *override) {
-        snprintf(buf, sizeof(buf), "%s \"%%s\"", override);
-        return buf;
-    }
-
-    /* Probe common POSIX shell installs: Git for Windows, MSYS2, per-user Git. */
-    const char *rel[] = {
-        "\\Git\\usr\\bin\\bash.exe",
-        "\\Git\\Git\\usr\\bin\\bash.exe",
-        "\\Git\\bin\\bash.exe",
-        "\\msys64\\usr\\bin\\bash.exe",
-    };
-    char base[8][64];
-    const char *pf = getenv("ProgramFiles");
-    const char *pf86 = getenv("ProgramFiles(x86)");
-    const char *local = getenv("LOCALAPPDATA");
-    if (pf)
-        snprintf(base[nb++], 64, "%s", pf);
-    if (pf86)
-        snprintf(base[nb++], 64, "%s", pf86);
-    if (local)
-        snprintf(base[nb++], 64, "%s\\Programs", local);
-    for (char d = 'C'; d <= 'F' && nb < 8; d++)
-        snprintf(base[nb++], 64, "%c:\\Program Files", d);
-    for (char d = 'C'; d <= 'F' && nb < 8; d++)
-        snprintf(base[nb++], 64, "%c:\\", d);
-
-    for (int i = 0; i < nb; i++) {
-        for (size_t j = 0; j < sizeof(rel) / sizeof(rel[0]); j++) {
-            char path[300];
-            snprintf(path, sizeof(path), "%s%s", base[i], rel[j]);
-            /* File presence is not enough: a half-installed Git can pass the
-             * attribute check but fail every command. Probe `bash -c "exit 0"`
-             * before committing to it (#274). */
-            if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES &&
-                shell_candidate_usable(path)) {
-                /* Non-login `bash -c` does not source /etc/profile, so $PATH
-                 * lacks bash's own /usr/bin and even `ls` is "command not
-                 * found". Prepend the bash directory (POSIX form) to PATH. */
-                char dir[300];
-                snprintf(dir, sizeof(dir), "%s", path);
-                char *slash = strrchr(dir, '\\');
-                if (slash)
-                    *slash = '\0';
-                char posixdir[320];
-                to_posix_dir(dir, posixdir, sizeof(posixdir));
-                snprintf(buf, sizeof(buf), "\"%s\" -c \"PATH=\\\"%s:$PATH\\\"; export PATH; %%s\"", path, posixdir);
-                return buf;
-            }
-        }
-    }
-
-    /* /s makes cmd strip ONLY the outer quotes of the /c argument, so inner
-     * quotes in the command survive (plain /c mangles multi-quoted lines). */
-    *kind = SH_CMDLINE;
-    snprintf(buf, sizeof(buf), "cmd.exe /s /c \"%%s\"");
-    return buf;
+    n = SearchPathW(path, L"git.exe", NULL, MAX_PATH, git, &filename);
+    free(path);
+    if (!n || n >= MAX_PATH || !filename || filename <= git) return;
+    filename[-1] = 0;
+    wchar_t *dir = wcsrchr(git, L'\\');
+    if (!dir || (_wcsicmp(dir, L"\\cmd") && _wcsicmp(dir, L"\\bin"))) return;
+    *dir = 0;
+    probe_bash(git, L"\\usr\\bin\\bash.exe");
 }
 
-/* Compose the full CreateProcess command line for `cmd` according to the
- * chosen backend's quoting style. */
-static void compose_shell_command(const char *cmd, char *full, size_t cap) {
-    sh_kind kind = SH_QUOTED;
-    const char *fmt = shell_fmt_kind(&kind);
-    if (kind == SH_QUOTED) {
-        /* the command is embedded inside a double-quoted argument: escape
-         * inner quotes so e.g. python -c "import pptx; ..." reaches the
-         * shell intact */
-        char *esc = (char *)malloc(strlen(cmd) * 2 + 1);
-        if (esc) {
-            char *o = esc;
-            for (const char *p = cmd; *p; p++) {
-                if (*p == '"')
-                    *o++ = '\\';
-                *o++ = *p;
-            }
-            *o = '\0';
-            snprintf(full, cap, fmt, esc);
-            free(esc);
-            return;
-        }
-    }
+static int probe_bash_root(const wchar_t *base) {
+    const wchar_t *rel[] = {L"\\Git\\usr\\bin\\bash.exe", L"\\Git\\Git\\usr\\bin\\bash.exe",
+                            L"\\Git\\bin\\bash.exe", L"\\msys64\\usr\\bin\\bash.exe"};
+    for (size_t i = 0; i < sizeof(rel) / sizeof(rel[0]); ++i)
+        if (probe_bash(base, rel[i])) return 1;
+    return 0;
+}
 
-    snprintf(full, cap, fmt, cmd);
+static BOOL CALLBACK find_bash(PINIT_ONCE once, PVOID parameter, PVOID *context) {
+    (void)once; (void)parameter; (void)context;
+    const wchar_t *vars[] = {L"ProgramFiles", L"ProgramFiles(x86)", L"LOCALAPPDATA"};
+    const wchar_t *roots[] = {L"C:\\Program Files", L"D:\\Program Files", L"E:\\Program Files",
+                              L"F:\\Program Files", L"C:", L"D:", L"E:", L"F:"};
+    wchar_t base[MAX_PATH];
+    for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); ++i) {
+        DWORD n = GetEnvironmentVariableW(vars[i], base, MAX_PATH);
+        if (!n || n >= MAX_PATH) continue;
+        if (!wcscmp(vars[i], L"LOCALAPPDATA")) {
+            if (n + 10 >= MAX_PATH) continue;
+            wcscat(base, L"\\Programs");
+        }
+        if (probe_bash_root(base)) return TRUE;
+    }
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); ++i)
+        if (probe_bash_root(roots[i])) return TRUE;
+    probe_git_on_path();
+    return TRUE;
+}
+
+int proc_bash_available(void) {
+    return InitOnceExecuteOnce(&bash_once, find_bash, NULL, NULL) && bash_path[0];
+}
+
+/* Append a complete quoted Windows argv element, or reject it before
+ * spawning. Backslashes are doubled before a quote or the closing delimiter. */
+static int append_quoted_arg(char *out, size_t cap, size_t *off, const char *prefix, const char *arg) {
+    size_t pos = *off;
+    size_t len = strlen(prefix);
+    if (pos + len + 3 > cap) return -1;
+    out[pos++] = '"';
+    memcpy(out + pos, prefix, len);
+    pos += len;
+    while (*arg) {
+        size_t slashes = 0;
+        while (*arg == '\\') { slashes++; arg++; }
+        size_t emit = (*arg == '"' || !*arg) ? slashes * 2 : slashes;
+        if (pos + emit + 4 > cap) return -1;
+        while (emit--) out[pos++] = '\\';
+        if (*arg == '"') out[pos++] = '\\';
+        if (*arg) out[pos++] = *arg++;
+    }
+    out[pos++] = '"';
+    out[pos] = 0;
+    *off = pos;
+    return 0;
+}
+
+/* Preserve the configured default for general commands. Explicit Bash and
+ * CMD requests are independent of COA_SHELL, with no cross-shell retries. */
+static int compose_shell_command(const char *cmd, char *full, size_t cap, windows_shell kind) {
+    if (kind == WIN_SHELL_POWERSHELL) {
+        /* Use the same interpreter for discovery and scripts. Going directly
+         * through CreateProcessW also avoids cmd.exe's shorter length limit. */
+        wchar_t system_dir[MAX_PATH];
+        char dir[3 * MAX_PATH];
+        UINT len = GetSystemDirectoryW(system_dir, MAX_PATH);
+        if (!len || len >= MAX_PATH ||
+            !WideCharToMultiByte(CP_UTF8, 0, system_dir, -1, dir, sizeof(dir), NULL, NULL))
+            return -1;
+        int n = snprintf(full, cap, "\"%s\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive %s", dir, cmd);
+        return n < 0 || (size_t)n >= cap ? -1 : 0;
+    }
+    const char *override = kind == WIN_SHELL_DEFAULT ? getenv("COA_SHELL") : NULL;
+    if (override && *override && !_stricmp(override, "cmd.exe /s /c")) {
+        kind = WIN_SHELL_CMD;
+    } else if (override && *override) {
+        int n = snprintf(full, cap, "%s ", override);
+        if (n < 0 || (size_t)n >= cap) return -1;
+        size_t off = (size_t)n;
+        return append_quoted_arg(full, cap, &off, "", cmd);
+    }
+    if (kind != WIN_SHELL_CMD && proc_bash_available()) {
+        /* Non-login Git Bash needs its own /usr/bin on PATH. Avoid
+         * interpolating the installation path into executable script text. */
+        int n = snprintf(full, cap, "\"%s\" -c ", bash_path);
+        if (n < 0 || (size_t)n >= cap) return -1;
+        size_t off = (size_t)n;
+        return append_quoted_arg(full, cap, &off, "PATH=/usr/bin:$PATH; export PATH; ", cmd);
+    }
+    if (kind == WIN_SHELL_BASH) return -1;
+    /* /s strips only the outer quotes, preserving inner CMD quotes. */
+    int n = snprintf(full, cap, "cmd.exe /s /c \"%s\"", cmd);
+    return n < 0 || (size_t)n >= cap ? -1 : 0;
 }
 
 /* UTF-8 -> UTF-16 (malloc'd). CreateProcessA treats the command line in the
@@ -169,62 +179,25 @@ static wchar_t *utf8_to_wide(const char *s) {
     return w;
 }
 
-/* True when the candidate shell can actually start and exit cleanly. Files
- * can exist while DLLs or permissions are broken; a 5s `-c "exit 0"` probe
- * catches that before the first real command fails. */
-static int shell_candidate_usable(const char *path) {
-    char cmd[640];
-    snprintf(cmd, sizeof(cmd), "\"%s\" -c \"exit 0\"", path);
-    wchar_t *w = utf8_to_wide(cmd);
-    if (!w)
-        return 1; /* cannot verify: keep the pre-existing existence behavior */
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    memset(&pi, 0, sizeof(pi));
-    BOOL ok = CreateProcessW(NULL, w, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                             NULL, NULL, &si, &pi);
-    free(w);
-    if (!ok)
-        return 0;
-    int usable = 0;
-    if (WaitForSingleObject(pi.hProcess, 5000) == WAIT_TIMEOUT)
-        TerminateProcess(pi.hProcess, 1);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    usable = code == 0;
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return usable;
-}
-
 void proc_shell_describe(char *buf, size_t cap) {
     if (!buf || !cap)
         return;
-    sh_kind kind = SH_QUOTED;
-    const char *fmt = shell_fmt_kind(&kind);
-    if (kind == SH_CMDLINE) {
+    const char *override = getenv("COA_SHELL");
+    if (override && *override && _stricmp(override, "cmd.exe /s /c")) {
+        const char *start = override + (*override == '"');
+        size_t n = strcspn(start, start == override ? " \t" : "\"");
+        snprintf(buf, cap, "%.*s (configured shell)", (int)(n > 90 ? 90 : n), start);
+    } else if ((!override || !*override) && proc_bash_available()) {
+        snprintf(buf, cap, "bash (POSIX syntax)");
+    } else {
         snprintf(buf, cap, "cmd.exe (cmd syntax)");
-        return;
     }
-    /* POSIX candidate: report the interpreter name so the prompt can tell the
-     * model to use POSIX syntax. The format starts with "path" -c "...". */
-    char name[100] = "bash";
-    const char *start = strchr(fmt, '"');
-    const char *end = start ? strchr(start + 1, '"') : NULL;
-    if (start && end && end > start + 1) {
-        size_t n = (size_t)(end - start - 1);
-        if (n >= sizeof(name))
-            n = sizeof(name) - 1;
-        memcpy(name, start + 1, n);
-        name[n] = '\0';
-    }
-    snprintf(buf, cap, "%s (POSIX syntax)", name);
 }
 
-static proc_result *proc_run_in_mode(const char *cmd, int timeout_ms, const char *cwd, int native_cmd) {
+proc_result *proc_run_windows_shell_in(const char *cmd, int timeout_ms, const char *cwd, windows_shell kind) {
     char full[32768];
+    if (!cmd || compose_shell_command(cmd, full, sizeof(full), kind))
+        return NULL;
     proc_result *r;
     char *buf;
     int64_t deadline;
@@ -255,14 +228,6 @@ static proc_result *proc_run_in_mode(const char *cmd, int timeout_ms, const char
                                &sa, OPEN_EXISTING, 0, NULL);
     si.dwFlags |= STARTF_USESTDHANDLES;
 
-    if (native_cmd) {
-        if (snprintf(full, sizeof(full), "cmd.exe /s /c \"%s\"", cmd) >= (int)sizeof(full)) {
-            CloseHandle(rd); CloseHandle(wr);
-            if (si.hStdInput != INVALID_HANDLE_VALUE) CloseHandle(si.hStdInput);
-            return NULL;
-        }
-    } else
-        compose_shell_command(cmd, full, sizeof(full));
     wchar_t *wfull = utf8_to_wide(full);
 
     /* lpCurrentDirectory must be a FULL path; a relative one makes
@@ -370,11 +335,15 @@ static proc_result *proc_run_in_mode(const char *cmd, int timeout_ms, const char
 }
 
 proc_result *proc_run_in(const char *cmd, int timeout_ms, const char *cwd) {
-    return proc_run_in_mode(cmd, timeout_ms, cwd, 0);
+    return proc_run_windows_shell_in(cmd, timeout_ms, cwd, WIN_SHELL_DEFAULT);
 }
 
 proc_result *proc_run_native_in(const char *cmd, int timeout_ms, const char *cwd) {
-    return proc_run_in_mode(cmd, timeout_ms, cwd, 1);
+    return proc_run_windows_shell_in(cmd, timeout_ms, cwd, WIN_SHELL_CMD);
+}
+
+proc_result *proc_run_bash_in(const char *cmd, int timeout_ms, const char *cwd) {
+    return proc_run_windows_shell_in(cmd, timeout_ms, cwd, WIN_SHELL_BASH);
 }
 
 void proc_result_free(proc_result *r) {
@@ -393,12 +362,8 @@ static int proc_spawn_detached_mode(const char *cmd, int native_cmd) {
 
     if (!cmd || !*cmd)
         return -1;
-    if (native_cmd) {
-        if (snprintf(full, sizeof(full), "cmd.exe /s /c \"%s\"", cmd) >= (int)sizeof(full))
-            return -1;
-    } else {
-        compose_shell_command(cmd, full, sizeof(full));
-    }
+    if (compose_shell_command(cmd, full, sizeof(full), native_cmd ? WIN_SHELL_CMD : WIN_SHELL_DEFAULT))
+        return -1;
     wchar_t *wfull = utf8_to_wide(full);
     if (!wfull)
         return -1;
@@ -476,18 +441,7 @@ static proc_popen *popen_spawn(char *const argv[], int merge_stderr, int direct)
         if (direct) {
             if (off + 4 >= sizeof cmdline) return NULL;
             if (i) cmdline[off++] = ' ';
-            cmdline[off++] = '"';
-            const char *a = argv[i];
-            while (*a) {
-                size_t slashes = 0;
-                while (*a == '\\') { slashes++; a++; }
-                size_t emit = (*a == '"' || !*a) ? slashes*2 : slashes;
-                if (off + emit + 4 >= sizeof cmdline) return NULL;
-                while (emit--) cmdline[off++] = '\\';
-                if (*a == '"') cmdline[off++] = '\\';
-                if (*a) cmdline[off++] = *a++;
-            }
-            cmdline[off++] = '"'; cmdline[off] = 0;
+            if (append_quoted_arg(cmdline, sizeof(cmdline), &off, "", argv[i])) return NULL;
             continue;
         }
         char q[800];

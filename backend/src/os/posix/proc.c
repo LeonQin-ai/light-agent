@@ -17,7 +17,7 @@
 #include <signal.h>
 #include <pthread.h>
 
-proc_result *proc_run_in(const char *cmd, int timeout_ms, const char *cwd) {
+static proc_result *proc_run_in_mode(const char *cmd, int timeout_ms, const char *cwd, int bash) {
     int pfd[2];
     /* make read end non-blocking for the read loop */
     int flags;
@@ -51,7 +51,7 @@ proc_result *proc_run_in(const char *cmd, int timeout_ms, const char *cwd) {
         dup2(pfd[1], STDERR_FILENO);
         close(pfd[0]);
         close(pfd[1]);
-        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        execl(bash ? "/bin/bash" : "/bin/sh", bash ? "bash" : "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
 
@@ -131,6 +131,18 @@ void proc_result_free(proc_result *r) {
 
 proc_result *proc_run(const char *cmd, int timeout_ms) {
     return proc_run_in(cmd, timeout_ms, NULL);
+}
+
+proc_result *proc_run_in(const char *cmd, int timeout_ms, const char *cwd) {
+    return proc_run_in_mode(cmd, timeout_ms, cwd, 0);
+}
+
+int proc_bash_available(void) {
+    return access("/bin/bash", X_OK) == 0;
+}
+
+proc_result *proc_run_bash_in(const char *cmd, int timeout_ms, const char *cwd) {
+    return proc_bash_available() ? proc_run_in_mode(cmd, timeout_ms, cwd, 1) : NULL;
 }
 
 proc_result *proc_run_native_in(const char *cmd, int timeout_ms, const char *cwd) {

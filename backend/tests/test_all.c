@@ -85,6 +85,7 @@
 #include <stdatomic.h>
 #ifdef _WIN32
 #include <windows.h>
+#include "os/windows_shell.h"
 #include <io.h>
 #include <direct.h>
 #define TEST_RMDIR _rmdir
@@ -811,11 +812,105 @@ static void test_memory(void) {
 }
 
 /* ---------- snapshot + tx + tools ---------- */
+static void check_shell(tool_registry *reg, const char *choice, const char *command, int ok, const char *expected) {
+    cJSON *args = cJSON_CreateObject();
+    if (choice) cJSON_AddStringToObject(args, "shell", choice);
+    cJSON_AddStringToObject(args, "command", command);
+    char *json = cJSON_PrintUnformatted(args);
+    tool_result *v = tool_execute(reg, "shell", json, NULL);
+    if (!v || v->ok != ok || !v->output || !strstr(v->output, expected))
+        printf("  shell %s, command %s, got %s\n", choice ? choice : "auto", command,
+               v && v->output ? v->output : "(null)");
+    CHECK(v && v->ok == ok && v->output && strstr(v->output, expected));
+    tool_result_free(v);
+    free(json);
+    cJSON_Delete(args);
+}
+
+static void test_explicit_bash(tool_registry *reg) {
+    if (!proc_bash_available()) {
+        check_shell(reg, "bash", "echo should-not-run", 0, "Bash unavailable");
+        return;
+    }
+    check_shell(reg, "bash", "a=(A B); [[ -n \"$BASH_VERSION\" ]] && printf '%s' \"${a[1]}-BASH\"", 1, "B-BASH");
+    check_shell(reg, "bash", "printf '%s' 'Get-ChildItem | echo $env:HOME' | tr a-z A-Z", 1, "GET-CHILDITEM | ECHO $ENV:HOME");
+    check_shell(reg, "bash", "printf '%s' \"a\\\"b\"", 1, "a\"b");
+    check_shell(reg, "bash", "exit 23", 0, "exit code 23");
+}
+
 #ifdef _WIN32
 static void test_windows_shell_routing(void) {
-    section("Windows PowerShell routing");
+    section("Windows shell selection and quoting");
+    static const struct { const char *script; windows_shell route; } cases[] = {
+        {"  \"C:/Program Files/PowerShell/7/pwsh.exe\" -Command \"$x=1\"", WIN_SHELL_CMD},
+        {"powershell -NoProfile -Command 'Write-Output $HOME' | sed -n 1p", WIN_SHELL_BASH},
+        {"# Bash text: echo $HOME\n $n = 1; $n++", WIN_SHELL_POWERSHELL},
+        {"get-childitem | select-object -First 1", WIN_SHELL_POWERSHELL},
+        {"git status | ForEach-Object { $_.Trim() }", WIN_SHELL_POWERSHELL},
+        {"[Console]::WriteLine('ok')", WIN_SHELL_POWERSHELL},
+        {"foreach ($i in 1..2) { $i }", WIN_SHELL_POWERSHELL},
+        {"if (Test-Path .) { Write-Output 'exists' }", WIN_SHELL_POWERSHELL},
+        {"for ($i=0; $i -lt 2; $i++) { $i }", WIN_SHELL_POWERSHELL},
+        {"for %i in (a b) do echo %i", WIN_SHELL_CMD},
+        {"for i in a b; do echo $i; done", WIN_SHELL_BASH},
+        {"if [ -d . ]; then printf 'ok'; fi", WIN_SHELL_BASH},
+        {"echo $env:USERNAME", WIN_SHELL_POWERSHELL},
+        {"echo %COMSPEC%", WIN_SHELL_CMD},
+        {"cd /d C:\\Temp", WIN_SHELL_CMD},
+        {"dir /b", WIN_SHELL_CMD},
+        {"bash -lc 'echo $env:path'", WIN_SHELL_BASH},
+        {"#!/usr/bin/env bash\necho Get-Process", WIN_SHELL_BASH},
+        {"#!/usr/bin/env pwsh\nWrite-Output 'ps'", WIN_SHELL_POWERSHELL},
+        {"name=$(pwd); echo \"$name\"", WIN_SHELL_BASH},
+        {"[[ -d . ]] && echo hello", WIN_SHELL_BASH},
+        {"cat <<'EOF'\nGet-Process\nEOF", WIN_SHELL_BASH},
+        {"python -c \"print('a; Get-Process | Out-String')\"", WIN_SHELL_DEFAULT},
+        {"printf '%s' 'powershell -Command $env:HOME' # Get-ChildItem", WIN_SHELL_DEFAULT},
+        {"git log --format=%h", WIN_SHELL_DEFAULT},
+        {"git-lfs version", WIN_SHELL_DEFAULT},
+        {"get-nonexistentlightagentprogram --test", WIN_SHELL_DEFAULT},
+        {"Test-LightAgentUnknownProgram --test", WIN_SHELL_DEFAULT},
+        {"docker-compose version", WIN_SHELL_DEFAULT},
+        {"dir /tmp", WIN_SHELL_DEFAULT},
+        {"echo powershell.exe", WIN_SHELL_DEFAULT},
+        {"echo \"hello\" | grep -i hello", WIN_SHELL_DEFAULT},
+        {"\v\f", WIN_SHELL_DEFAULT},
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); ++i) {
+        windows_shell route = windows_shell_auto(cases[i].script);
+        if (route != cases[i].route) printf("  wrong shell for %s\n", cases[i].script);
+        CHECK(route == cases[i].route);
+    }
     tool_registry *registry = tool_registry_new();
     tool_register_builtins(registry);
+    test_explicit_bash(registry);
+    check_shell(registry, NULL, "$a=@('one','two'); foreach ($i in $a) { Write-Output ('ps-' + $i) }", 1, "ps-two");
+    check_shell(registry, "auto", "Write-Output 'raw' | ForEach-Object { $_.ToUpper() }", 1, "RAW");
+    /* The encoded script exceeds CMD's 8191 byte command limit. */
+    char long_script[4400];
+    memset(long_script, ' ', 4200);
+    strcpy(long_script + 4200, "Write-Output 'long-script-ok'");
+    check_shell(registry, NULL, long_script, 1, "long-script-ok");
+    check_shell(registry, NULL, "echo %COMSPEC%", 1, ".exe");
+    check_shell(registry, "cmd", "echo Get-ChildItem $env:HOME", 1, "Get-ChildItem $env:HOME");
+    check_shell(registry, "powershell", "Write-Output '[[ bash ]]'", 1, "[[ bash ]]");
+    check_shell(registry, "unsupported", "echo should-not-run", 0, "Nothing was executed");
+    if (proc_bash_available()) {
+        check_shell(registry, NULL, "items=(one two); printf 'auto-%s' \"${items[1]}\" | tr a-z A-Z", 1, "AUTO-TWO");
+        check_shell(registry, "auto", "bash -c '[[ -n \"$BASH_VERSION\" ]] && echo bash-wrapper'", 1, "bash-wrapper");
+        check_shell(registry, NULL, "for i in a b; do printf '%s' \"$i\"; done", 1, "ab");
+        check_shell(registry, NULL, "powershell -NoProfile -Command '$n=40; Write-Output ($n+2)' | tr -d '\\r'", 1, "42");
+        check_shell(registry, NULL, "powershell -NoProfile -InputFormat Text -Command 'Write-Output 123' | sed 's/123/456/'", 1, "456");
+        check_shell(registry, "bash", "powershell -NoProfile -Command 'Write-Output 123' | sed 's/123/456/'", 1, "456");
+        /* A failed command may already have written data. Never replay it. */
+        fs_mkdirs("state-test");
+        fs_remove("state-test/shell-once.txt");
+        check_shell(registry, NULL, "x=ONCE; printf %s \"$x\" >> state-test/shell-once.txt; exit 7", 0, "exit code 7");
+        char *written = fs_read_file("state-test/shell-once.txt");
+        CHECK_STR(written, "ONCE");
+        free(written);
+        fs_remove("state-test/shell-once.txt");
+    }
     tool_result *launcher = tool_execute(registry, "shell",
         "{\"command\":\"powershell -NoProfile -NonInteractive -Command \\\"$items=@('first','second'); foreach ($item in $items) { Write-Output $item }\\\"\"}", NULL);
     CHECK(launcher && launcher->ok && strstr(launcher->output, "first") && strstr(launcher->output, "second"));
@@ -916,6 +1011,8 @@ static void test_snapshot_tx(void) {
         tool_result_free(v); free(json); cJSON_Delete(a); strbuf_free(&command);
     }
 
+#else
+    test_explicit_bash(reg);
 #endif
     /* A failed password login must not leave local secret/helper files behind.
      * Use a separate working directory to cover relative state_root paths. */
@@ -2953,7 +3050,7 @@ static void test_failed_script_recovery_guidance(void) {
 }
 
 typedef struct shell_recovery_fixture {
-    int model_calls, shell_calls, saw_guidance, evidence, ordinary_failure;
+    int model_calls, shell_calls, saw_guidance, evidence, ordinary_failure, bash_failure;
 } shell_recovery_fixture;
 
 static int shell_recovery_chat(llm *self, const llm_request *req, llm_response *resp) {
@@ -2981,7 +3078,15 @@ static tool_result *shell_recovery_execute(const tool *self, const tool_ctx *ctx
         "exit code 1\nFullyQualifiedErrorId: CommandNotFoundException",
     };
     int call = f->shell_calls++;
-    return tool_result_new(0, f->ordinary_failure ? "exit code 7\nvalidation did not pass" : failures[call % 3]);
+    if (f->bash_failure) {
+        static const char *bash_failures[] = {
+            "exit code 127\n/usr/bin/bash: line 1: missing: command not found",
+            "exit code 2\n/usr/bin/bash: -c: line 1: syntax error near unexpected token",
+            "shell: Bash unavailable. Nothing was executed."
+        };
+        return tool_result_new(0, bash_failures[call % 3]);
+    }
+    return tool_result_new(0, f->ordinary_failure ? "exit code 2\nvalidation did not pass" : failures[call % 3]);
 }
 
 static tool_result *shell_recovery_fact(const tool *self, const tool_ctx *ctx, const char *args) {
@@ -2992,8 +3097,8 @@ static tool_result *shell_recovery_fact(const tool *self, const tool_ctx *ctx, c
 static void test_fast_shell_recovery(void) {
     section("Fast shell recovery stops only on classified failures without fresh evidence");
     static const llm_vtable vt = {.chat = shell_recovery_chat};
-    for (int mode = 0; mode < 4; mode++) {
-        shell_recovery_fixture f = {.evidence = mode == 1, .ordinary_failure = mode == 3};
+    for (int mode = 0; mode < 5; mode++) {
+        shell_recovery_fixture f = {.evidence = mode == 1, .ordinary_failure = mode == 3, .bash_failure = mode == 4};
         llm provider = {.vt = &vt, .provider = "fixture", .model = "fixture", .impl = &f};
         tool_registry *reg = tool_registry_new();
         CHECK(reg != NULL);
@@ -3007,11 +3112,11 @@ static void test_fast_shell_recovery(void) {
         if (r) {
             char *answer = NULL;
             int rc = reasoning_run(r, "Verify the workspace result", &answer);
-            if (mode == 0) {
+            if (mode == 0 || f.bash_failure) {
                 CHECK(rc != 0 && f.model_calls == 3 && f.shell_calls == 3 && f.saw_guidance);
                 CHECK(answer && strstr(answer, "已有三轮 Shell 命令"));
                 char *steps = reasoning_steps_json(r);
-                CHECK(steps && strstr(steps, "CommandNotFoundException"));
+                CHECK(steps && strstr(steps, f.bash_failure ? "Bash unavailable" : "CommandNotFoundException"));
                 free(steps);
             } else {
                 CHECK(f.shell_calls >= 4 && answer && !strstr(answer, "已有三轮 Shell 命令"));

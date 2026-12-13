@@ -425,8 +425,27 @@ short-lived local secret file; the password is never placed on the ssh command
 line. The tool requires host-key verification, bounds the command timeout to
 60 seconds, and never publishes an in-flight session task into shared memory.
 
-On Windows, `shell` accepts `{"shell":"powershell","command":"Get-ChildItem"}`
-or `"shell":"cmd"`; the default remains automatic. `file_read` returns up to
+The shell tool accepts an optional interpreter for each command. On Windows,
+omitting it or using `auto` selects the outer shell before execution.
+
+| Example tool arguments | Interpreter |
+| --- | --- |
+| `{"command":"$n=40; Write-Output ($n+2)"}` | Windows PowerShell |
+| `{"command":"items=(one two); echo ${items[1]}"}` | Git Bash or MSYS2 Bash |
+| `{"command":"echo %COMSPEC%"}` | CMD |
+| `{"shell":"bash","command":"printf '%s' 'Get-Process'"}` | Explicit Bash, with literal text |
+
+Auto uses syntax and executable names. For ambiguous dashed names it checks
+the local PowerShell command catalog, cached on first use. Commands without a
+distinctive form keep the configured `COA_SHELL` default, otherwise Bash
+when available and CMD as a fallback. For mixed syntax, set `shell` to
+`bash`, `powershell` or `cmd` to choose the outer interpreter. Pass raw script
+text to `powershell`. A full PowerShell launcher can be passed in auto mode.
+The runtime never replays a failed command in another shell. Explicit Bash
+reports an error if unavailable. On Linux and macOS the default stays
+`/bin/sh` and `shell=bash` selects `/bin/bash`.
+
+`file_read` returns up to
 7000 bytes per call and accepts `offset_bytes` for the next page of a large
 text file. The chat's deep-thinking choice is per session, while the shared
 memory switch applies to every session.

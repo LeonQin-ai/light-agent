@@ -14,6 +14,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include "os/windows_shell.h"
 #else
 #include <unistd.h>
 #include <sys/stat.h>
@@ -81,25 +82,6 @@ static char *oem_to_utf8(const char *in) {
     return u8;
 }
 
-/* PowerShell mode accepts script text, not a second PowerShell launcher.
- * Reject before execution: an outer interpreter would expand inner variables.
- * This is executable-token validation, never task/answer classification. */
-static int is_powershell_launcher(const char *command) {
-    const char *p = command;
-    while (isspace((unsigned char)*p)) ++p;
-    char quote = (*p == '\"' || *p == '\'') ? *p++ : 0;
-    const char *start = p;
-    while (*p && (quote ? *p != quote : !isspace((unsigned char)*p))) ++p;
-    const char *base = start;
-    for (const char *q = start; q < p; ++q)
-        if (*q == '/' || *q == '\\') base = q + 1;
-    size_t n = (size_t)(p - base);
-    return (n == 10 && _strnicmp(base, "powershell", n) == 0) ||
-           (n == 14 && _strnicmp(base, "powershell.exe", n) == 0) ||
-           (n == 4 && _strnicmp(base, "pwsh", n) == 0) ||
-           (n == 8 && _strnicmp(base, "pwsh.exe", n) == 0);
-}
-
 /* -EncodedCommand takes UTF-16LE base64, avoiding cmd/PowerShell quote
  * reinterpretation for commands containing pipes, quotes or Unicode. */
 static char *powershell_command(const char *utf8) {
@@ -118,7 +100,7 @@ static char *powershell_command(const char *utf8) {
     const unsigned char *bytes = (const unsigned char *)wide;
     size_t length = (size_t)(n - 1) * sizeof(*wide);
     size_t encoded_len = ((length + 2) / 3) * 4;
-    const char *prefix = "powershell.exe -NoProfile -NonInteractive -EncodedCommand ";
+    const char *prefix = "-EncodedCommand ";
     char *out = malloc(strlen(prefix) + encoded_len + 1);
     if (!out) { free(wide); return NULL; }
     size_t pos = strlen(prefix);
@@ -142,14 +124,13 @@ int ssh_askpass_run_if_requested(void) { return -1; }
 #endif
 
 static tool_result *shell_exec_impl(const tool *self, const tool_ctx *ctx, const char *args_json,
-                                    int native_shell, int *exit_code_out, int *timed_out_out) {
+                                    int *exit_code_out, int *timed_out_out) {
     cJSON *args;
     cJSON *cmd_j;
     int timeout_ms = 15000;
     cJSON *t_j;
     proc_result *pr;
     char *converted = NULL;
-    char *ps_command = NULL;
     tool_result *r;
 
     (void)self;
@@ -174,38 +155,46 @@ static tool_result *shell_exec_impl(const tool *self, const tool_ctx *ctx, const
 
     const char *command_text = cmd_j->valuestring;
     cJSON *shell_j = cJSON_GetObjectItemCaseSensitive(args, "shell");
-    if (shell_j && cJSON_IsString(shell_j)) {
-        const char *choice = shell_j->valuestring;
-        if (strcmp(choice, "cmd") == 0) native_shell = 1;
-        else if (strcmp(choice, "powershell") == 0) {
-#if defined(_WIN32)
-            if (is_powershell_launcher(command_text)) {
-                cJSON_Delete(args);
-                return tool_result_new(0, "shell: powershell mode requires raw script text, without powershell/pwsh -Command. Pass the script directly with shell=powershell, or use shell=cmd for a complete launcher command. Nothing was executed.");
-            }
-            ps_command = powershell_command(command_text);
-            if (!ps_command) { cJSON_Delete(args); return tool_result_new(0, "shell: invalid PowerShell command"); }
-            command_text = ps_command;
-            native_shell = 1;
-#else
-            cJSON_Delete(args);
-            return tool_result_new(0, "shell: PowerShell mode is supported on Windows");
-#endif
-        } else if (strcmp(choice, "auto") != 0) {
-            cJSON_Delete(args);
-            return tool_result_new(0, "shell: shell must be auto, cmd or powershell");
-        }
+    const char *choice = shell_j ? cJSON_GetStringValue(shell_j) : "auto";
+    if (!choice || (strcmp(choice, "auto") && strcmp(choice, "bash") &&
+                    strcmp(choice, "cmd") && strcmp(choice, "powershell"))) {
+        cJSON_Delete(args);
+        return tool_result_new(0, "shell: shell must be auto, bash, cmd or powershell. Nothing was executed.");
     }
+    const char *cwd = ctx ? ctx->workspace : NULL;
+    int bash = !strcmp(choice, "bash");
 #if defined(_WIN32)
-    /* Git Bash expands $variables in a leading PowerShell launcher's
-     * -Command argument. Pass the launcher through Windows quoting instead. */
-    if (!native_shell && is_powershell_launcher(command_text))
-        native_shell = 1;
+    windows_shell route = bash ? WIN_SHELL_BASH :
+        !strcmp(choice, "cmd") ? WIN_SHELL_CMD :
+        !strcmp(choice, "powershell") ? WIN_SHELL_POWERSHELL : windows_shell_auto(command_text);
+    bash = route == WIN_SHELL_BASH;
+    char *ps_command = NULL;
+    if (route == WIN_SHELL_POWERSHELL) {
+        if (windows_ps_launcher(command_text)) {
+            cJSON_Delete(args);
+            return tool_result_new(0, "shell: powershell mode requires raw script text. Omit shell for a complete launcher command. Nothing was executed.");
+        }
+        ps_command = powershell_command(command_text);
+        if (!ps_command) { cJSON_Delete(args); return tool_result_new(0, "shell: invalid PowerShell command"); }
+        command_text = ps_command;
+    }
+#else
+    if (!strcmp(choice, "powershell")) {
+        cJSON_Delete(args);
+        return tool_result_new(0, "shell: PowerShell mode is supported on Windows");
+    }
 #endif
-    pr = native_shell
-        ? proc_run_native_in(command_text, timeout_ms, ctx ? ctx->workspace : NULL)
-        : proc_run_in(command_text, timeout_ms, ctx ? ctx->workspace : NULL);
+    if (bash && !proc_bash_available()) {
+        cJSON_Delete(args);
+        return tool_result_new(0, "shell: Bash unavailable. Install Bash (Git Bash on Windows) or choose another shell. Nothing was executed.");
+    }
+    /* Run exactly once. An error may follow a successful write. */
+#if defined(_WIN32)
+    pr = proc_run_windows_shell_in(command_text, timeout_ms, cwd, route);
     free(ps_command);
+#else
+    pr = bash ? proc_run_bash_in(command_text, timeout_ms, cwd) : proc_run_in(command_text, timeout_ms, cwd);
+#endif
     cJSON_Delete(args);
     if (!pr)
         return tool_result_new(0, "shell: failed to spawn process");
@@ -252,15 +241,19 @@ static tool_result *shell_exec_impl(const tool *self, const tool_ctx *ctx, const
 }
 
 static tool_result *shell_exec(const tool *self, const tool_ctx *ctx, const char *args_json) {
-    return shell_exec_impl(self, ctx, args_json, 0, NULL, NULL);
+    return shell_exec_impl(self, ctx, args_json, NULL, NULL);
 }
 
 const tool *tool_shell(void) {
     static const tool t = {
         "shell",
-        "Run a command and capture stdout+stderr. On Windows use shell=powershell with raw PowerShell script text for cmdlets, variables and pipelines. Do not wrap that script in powershell -Command or cmd /c. PowerShell errors stop the script unless explicitly handled. Use shell=cmd for CMD syntax. For file changes, declare affected file paths in outputs so actual artifact changes count as progress. Omit outputs for read-only checks.",
-        "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"shell\":{\"type\":\"string\"},\"outputs\":{\"type\":\"array\",\"maxItems\":16,\"items\":{\"type\":\"string\"},\"description\":\"Output file paths changed by this command, used to verify actual artifact progress\"}}"
-        "}",
+        "Run a command and capture stdout+stderr. Omit shell for automatic selection or specify the interpreter for raw script text. For file changes, declare affected paths in outputs.",
+        "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"shell\":{\"type\":\"string\",\"enum\":[\"auto\",\"bash\""
+#if defined(_WIN32)
+        ",\"powershell\",\"cmd\""
+#endif
+        "]},\"outputs\":{\"type\":\"array\",\"maxItems\":16,\"items\":{\"type\":\"string\"},\"description\":\"Output file paths changed by this command, used to verify actual artifact progress\"}}"
+        ",\"required\":[\"command\"]}",
         1,
         shell_exec,
         NULL,
@@ -811,7 +804,7 @@ static tool_result *ssh_exec(const tool *self, const tool_ctx *ctx, const char *
         cJSON_Delete(profile_root); cJSON_Delete(args);
         return tool_result_new(0, "ssh: out of memory");
     }
-    result = shell_exec_impl(NULL, ctx, shell_args, 1, &ssh_exit_code, &ssh_timed_out);
+    result = shell_exec_impl(NULL, ctx, shell_args, &ssh_exit_code, &ssh_timed_out);
     /* OpenSSH uses 255 for transport/authentication errors and otherwise
      * returns the remote command's exit status. A remote `false` is still a
      * successful login, so keep the credential while reporting tool failure. */

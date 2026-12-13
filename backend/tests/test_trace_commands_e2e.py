@@ -6,7 +6,7 @@ backend=Path(__file__).resolve().parents[1];build=backend/os.environ.get('COA_BU
 count=0
 python='python' if os.name=='nt' else 'python3'
 commands=[{'command':python+' -c "print(123456)"'}, {'command':python+' -c "import sys; print(7654321); sys.exit(7)"'}, {'command':python+' -c "import time; time.sleep(2)"','timeout_ms':100}, {'command':python+' -c "print(444444)"'}]
-if os.name=='nt':commands[0]={'command':"Write-Progress -Activity fixture -Status loading -PercentComplete 10; Write-Output '123456 中文'",'shell':'powershell'}
+if os.name=='nt':commands[0]={'command':"Write-Progress -Activity fixture -Status loading -PercentComplete 10; Write-Output '123456 中文'"}
 class Provider(BaseHTTPRequestHandler):
  def log_message(self,*args):pass
  def do_POST(self):
