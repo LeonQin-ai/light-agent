@@ -67,16 +67,9 @@ static BOOL CALLBACK load_catalog(PINIT_ONCE once, PVOID param, PVOID *context) 
     return TRUE;
 }
 
-/* Only inspect the Verb-Noun form at command positions. A dash in a program
- * name (git-lfs, docker-compose, etc.) is not sufficient evidence. */
-static int cmdlet(const char *p) {
-    const char *dash = identifier_end(p);
-    if (dash == p || *dash != '-' || !isalpha((unsigned char)dash[1])) return 0;
-    const char *end = identifier_end(dash + 1);
-    if (*end && !isspace((unsigned char)*end) && !strchr(";|)}", *end)) return 0;
+static int catalog_has(const char *p, size_t len) {
     if (!InitOnceExecuteOnce(&catalog_once, load_catalog, NULL, NULL) || !ps_names)
-        return 0; /* no evidence, keep the configured default */
-    size_t len = (size_t)(end - p);
+        return 0;
     for (const char *name = ps_names; *name;) {
         size_t n = strcspn(name, "\r\n");
         if (len == n && !_strnicmp(name, p, len)) return 1;
@@ -84,6 +77,23 @@ static int cmdlet(const char *p) {
         name += strspn(name, "\r\n");
     }
     return 0;
+}
+
+/* Recognize Verb-Noun at command positions. Mixed-case cmdlets, script
+ * blocks and named PowerShell parameters work even on cold/offline hosts.
+ * Lowercase dashed programs are ambiguous. Defer catalog lookup until the
+ * entire pipeline has been checked for stronger evidence. */
+static int cmdlet(const char *p, int lookup, int *ambiguous) {
+    const char *dash = identifier_end(p);
+    if (dash == p || *dash != '-' || !isalpha((unsigned char)dash[1])) return 0;
+    const char *end = identifier_end(dash + 1);
+    if (*end && !isspace((unsigned char)*end) && !strchr(";|)}", *end)) return 0;
+    const char *arg = skip_space(end);
+    if (arg[0] == '-' && arg[1] == '-') return 0;
+    if (*arg == '{' || (*arg == '-' && isupper((unsigned char)arg[1]) && isalpha((unsigned char)arg[2])) ||
+        (isupper((unsigned char)*p) && isupper((unsigned char)dash[1]))) return 1;
+    *ambiguous = 1;
+    return lookup && catalog_has(p, (size_t)(end - p));
 }
 
 /* Skip one argument, including quoted data and escaped separators. Looking
@@ -103,7 +113,7 @@ static const char *skip_word(const char *p) {
 /* The same control keyword can introduce different grammars. For example,
  * 'for name in ...' is Bash, 'for ($i=...)' is PowerShell, and 'for %i ...'
  * is CMD. Leave incomplete or ambiguous fragments to the default. */
-static windows_shell control_syntax(const char *p, size_t n, const char *arg) {
+static windows_shell control_syntax(const char *p, size_t n, const char *arg, int lookup, int *ambiguous) {
     if (n == 3 && !_strnicmp(p, "for", n)) {
         if (*arg == '%') return WIN_SHELL_CMD;
         if (!strncmp(arg, "((", 2)) return WIN_SHELL_BASH;
@@ -113,13 +123,14 @@ static windows_shell control_syntax(const char *p, size_t n, const char *arg) {
     }
     if ((n == 2 && !_strnicmp(p, "if", n)) || (n == 5 && !_strnicmp(p, "while", n))) {
         if (*arg == '[' || !strncmp(arg, "((", 2)) return WIN_SHELL_BASH;
-        if (*arg == '(' && (arg[1] == '$' || cmdlet(skip_space(arg + 1)))) return WIN_SHELL_POWERSHELL;
+        if (*arg == '(' && (arg[1] == '$' || cmdlet(skip_space(arg + 1), lookup, ambiguous)))
+            return WIN_SHELL_POWERSHELL;
     }
     if (n == 7 && !_strnicmp(p, "foreach", n) && *arg == '(') return WIN_SHELL_POWERSHELL;
     return WIN_SHELL_DEFAULT;
 }
 
-windows_shell windows_shell_auto(const char *command) {
+static windows_shell infer_shell(const char *command, int lookup, int *ambiguous) {
     int head = 1;
     for (const char *p = skip_space(command); *p; p = skip_space(p)) {
         if (*p == '#') {
@@ -127,6 +138,7 @@ windows_shell windows_shell_auto(const char *command) {
                 const char *interp = skip_space(p + 2);
                 if (executable(interp, "env")) interp = skip_space(skip_word(interp));
                 if (executable(interp, "bash") || executable(interp, "sh")) return WIN_SHELL_BASH;
+                if (windows_ps_launcher(interp)) return WIN_SHELL_POWERSHELL;
             }
             p += strcspn(p, "\n");
             continue;
@@ -157,7 +169,7 @@ windows_shell windows_shell_auto(const char *command) {
             }
             const char *end = identifier_end(p);
             const char *arg = skip_space(end);
-            windows_shell control = control_syntax(p, (size_t)(end - p), arg);
+            windows_shell control = control_syntax(p, (size_t)(end - p), arg, lookup, ambiguous);
             if (control != WIN_SHELL_DEFAULT) return control;
             if ((end != p && *end == '=') || !strncmp(p, "[[", 2) || !strncmp(p, "((", 2))
                 return WIN_SHELL_BASH;
@@ -166,7 +178,7 @@ windows_shell windows_shell_auto(const char *command) {
                 (end - p == 2 && !_strnicmp(p, "cd", 2) && !_strnicmp(arg, "/d ", 3)) ||
                 (end - p == 3 && !_strnicmp(p, "set", 3) && *identifier_end(arg) == '='))
                 return WIN_SHELL_CMD;
-            if (cmdlet(p) || (*p == '(' && cmdlet(p + 1)) ||
+            if (cmdlet(p, lookup, ambiguous) || (*p == '(' && cmdlet(p + 1, lookup, ambiguous)) ||
                 (*p == '[' && *identifier_end(p + 1) == ']'))
                 return WIN_SHELL_POWERSHELL;
         }
@@ -184,4 +196,17 @@ windows_shell windows_shell_auto(const char *command) {
         p = skip_word(p);
     }
     return WIN_SHELL_DEFAULT;
+}
+
+windows_shell windows_shell_syntax(const char *command) {
+    int ambiguous = 0;
+    return infer_shell(command, 0, &ambiguous);
+}
+
+windows_shell windows_shell_auto(const char *command) {
+    int ambiguous = 0;
+    windows_shell route = infer_shell(command, 0, &ambiguous);
+    if (route == WIN_SHELL_DEFAULT && ambiguous)
+        route = infer_shell(command, 1, &ambiguous);
+    return route;
 }

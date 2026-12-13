@@ -435,8 +435,8 @@ omitting it or using `auto` selects the outer shell before execution.
 | `{"command":"echo %COMSPEC%"}` | CMD |
 | `{"shell":"bash","command":"printf '%s' 'Get-Process'"}` | Explicit Bash, with literal text |
 
-Auto uses syntax and executable names. For ambiguous dashed names it checks
-the local PowerShell command catalog, cached on first use. Commands without a
+Auto checks syntax and executable names first. Only ambiguous dashed names
+need the optional local PowerShell catalog, cached on first use. Commands without a
 distinctive form keep the configured `COA_SHELL` default, otherwise Bash
 when available and CMD as a fallback. For mixed syntax, set `shell` to
 `bash`, `powershell` or `cmd` to choose the outer interpreter. Pass raw script

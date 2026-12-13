@@ -9,6 +9,7 @@ typedef enum {
 } windows_shell;
 
 /* Resolve a single outer interpreter without running or changing the command. */
+windows_shell windows_shell_syntax(const char *command); /* no discovery or subprocesses */
 windows_shell windows_shell_auto(const char *command);
 int windows_ps_launcher(const char *command);
 
