@@ -15,6 +15,7 @@
 #include "runtime/flow_store.h"
 #include "action/tools.h"
 #include "memory/memory.h"
+#include "memory/runtime.h"
 #include "memory/summary.h"
 #include "snapshot/snapshot.h"
 #include "infra/metrics.h"
@@ -22,6 +23,7 @@
 #include "infra/config.h"
 #include "security/secret.h"
 #include "infra/catalog.h"
+#include "infra/evolver_status.h"
 #include "infra/logging.h"
 #include "llm/llm.h"
 #include "llm/image.h"
@@ -143,6 +145,33 @@ static const char *task_status_str(task_status st) {
     default:
         return "UNKNOWN";
     }
+}
+
+static void add_file_read_recovery(cJSON *task) {
+    cJSON *evolution = cJSON_AddObjectToObject(task, "evolution");
+    if (evolution)
+        cJSON_AddBoolToObject(evolution, "file_read_recovered", 1);
+}
+
+static int journal_file_read_recovered(const cJSON *record) {
+    const char *status = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(record, "status"));
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(record, "id");
+    const cJSON *spans = cJSON_GetObjectItemCaseSensitive(record, "spans");
+    if (!status || strcmp(status, "DONE") || !cJSON_IsNumber(id) || !cJSON_IsArray(spans))
+        return 0;
+    const cJSON *span;
+    cJSON_ArrayForEach(span, spans) {
+        const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(span, "name"));
+        const cJSON *task_id = cJSON_GetObjectItemCaseSensitive(span, "task_id");
+        const cJSON *ended = cJSON_GetObjectItemCaseSensitive(span, "end_ms");
+        const cJSON *result = cJSON_GetObjectItemCaseSensitive(span, "status");
+        if (name && !strcmp(name, EVOLVER_FILE_READ_RETRY_SPAN) &&
+            cJSON_IsNumber(task_id) && task_id->valuedouble == id->valuedouble &&
+            cJSON_IsNumber(ended) && ended->valuedouble > 0 &&
+            cJSON_IsNumber(result) && result->valuedouble == 1.0)
+            return 1;
+    }
+    return 0;
 }
 
 static void scheduler_submit_error(http_response *resp, int64_t id) {
@@ -465,6 +494,8 @@ static int h_task_get(const http_request *req, http_response *resp, void *ud) {
         cJSON_AddStringToObject(o, "input", t->input);
     if (t->status >= TS_DONE && t->output)
         cJSON_AddStringToObject(o, "output", t->output);
+    if (t->status == TS_DONE && trace_task_succeeded(ctx->trace, t->id, EVOLVER_FILE_READ_RETRY_SPAN))
+        add_file_read_recovery(o);
     /* live progress of the running agent loop (runs are serialized, so the
      * reasoning engine's progress IS this task's progress). Polled without
      * a lock — display-grade accuracy. Flow container tasks (userdata==2)
@@ -3045,6 +3076,8 @@ static int h_chat_history(const http_request *req, http_response *resp, void *ud
             if (v)
                 cJSON_AddItemToObject(run, fields[i], cJSON_Duplicate(v, 1));
         }
+        if (journal_file_read_recovered(record))
+            add_file_read_recovery(run);
         cJSON_AddItemToArray(runs, run);
     }
     cJSON_Delete(records);
@@ -3205,6 +3238,75 @@ static int h_memory(const http_request *req, http_response *resp, void *ud) {
     cJSON_Delete(root);
     http_resp_json(resp, s ? s : "{}");
     free(s);
+    return 0;
+}
+
+static int h_memory_evolution_lesson(const http_request *req, http_response *resp, void *ud) {
+    runtime_ctx *ctx = ud;
+    int revoke = strcmp(req->path, "/v1/memory/evolution-lessons/revoke") == 0;
+    const char *token = getenv("COA_EVOLVER_LESSON_TOKEN");
+    size_t token_len = token ? strlen(token) : 0;
+    if ((!revoke && strcmp(req->path, "/v1/memory/evolution-lessons") != 0) || token_len < 32 || token_len > 256 ||
+        auth_check(ctx->auth, token)) {
+        resp->status = 404;
+        http_resp_json(resp, "{\"error\":\"evolution lesson import unavailable\"}");
+        return 0;
+    }
+    for (size_t i = 0; i < token_len; i++) {
+        unsigned char ch = (unsigned char)token[i];
+        if (ch <= ' ' || ch >= 127) {
+            resp->status = 404;
+            http_resp_json(resp, "{\"error\":\"evolution lesson import unavailable\"}");
+            return 0;
+        }
+    }
+    auth *producer = auth_new();
+    if (!producer || auth_add_key(producer, token) != 0) {
+        auth_free(producer);
+        resp->status = 503;
+        http_resp_json(resp, "{\"error\":\"evolution lesson import unavailable\"}");
+        return 0;
+    }
+    int authorized = auth_check_header(producer, req->authorization);
+    auth_free(producer);
+    if (!authorized) {
+        resp->status = 401;
+        http_resp_json(resp, "{\"error\":\"unauthorized evolution lesson producer\"}");
+        return 0;
+    }
+    if (req->body_len > MEMORY_EVOLVER_BODY_MAX) {
+        resp->status = 413;
+        http_resp_json(resp, "{\"error\":\"evolution lesson exceeds input limit\"}");
+        return 0;
+    }
+    const char *source = getenv("COA_EVOLVER_LESSON_SOURCE");
+    if (!source || !*source)
+        source = "agent-evolver";
+    char record_id[64];
+    memory_evolver_status status = revoke
+        ? memory_runtime_revoke_lesson(ctx->memory_v3, source, req->body, req->body_len, record_id, sizeof(record_id))
+        : memory_runtime_ingest_lesson(ctx->memory_v3, source, req->body, req->body_len, record_id, sizeof(record_id));
+    switch (status) {
+    case MEMORY_EVOLVER_STORED:
+    case MEMORY_EVOLVER_DUPLICATE:
+    case MEMORY_EVOLVER_RETIRED:
+        http_resp_appendf(resp, "{\"ok\":true,\"record_id\":\"%s\",\"duplicate\":%s%s}",
+                          record_id, status == MEMORY_EVOLVER_STORED ? "false" : "true",
+                          revoke || status == MEMORY_EVOLVER_RETIRED ? ",\"deprecated\":true" : "");
+        break;
+    case MEMORY_EVOLVER_INVALID:
+        resp->status = 400;
+        http_resp_json(resp, "{\"error\":\"invalid evolution lesson evidence\"}");
+        break;
+    case MEMORY_EVOLVER_CONFLICT:
+        resp->status = 409;
+        http_resp_json(resp, "{\"error\":\"evolution run ID already has different evidence\"}");
+        break;
+    default:
+        resp->status = 503;
+        http_resp_json(resp, "{\"error\":\"evolution lesson persistence unavailable\"}");
+        break;
+    }
     return 0;
 }
 
@@ -3610,6 +3712,23 @@ static int h_favicon(const http_request *req, http_response *resp, void *ud) {
     return 0;
 }
 
+static int h_evolution_overview(const http_request *req, http_response *resp, void *ud) {
+    if (!authz_ok(ud, req, resp))
+        return 0;
+    if (strcmp(req->path, EVOLVER_OVERVIEW_PATH) != 0) {
+        resp->status = 404;
+        http_resp_json(resp, "{\"error\":\"not found\"}");
+        return 0;
+    }
+    snprintf(resp->cache_control, sizeof resp->cache_control, "no-store");
+    char *json = evolver_overview_json();
+    if (!json)
+        return -1;
+    http_resp_json(resp, json);
+    free(json);
+    return 0;
+}
+
 static int h_trace(const http_request *req, http_response *resp, void *ud) {
     runtime_ctx *ctx = (runtime_ctx *)ud;
     char task_buf[32];
@@ -3700,6 +3819,88 @@ static int h_trace_history(const http_request *req, http_response *resp, void *u
     cJSON_Delete(result);
     cJSON_Delete(records);
     return 0;
+}
+
+static int trace_page_query(const char *query, char after[TASKLOG_TRACE_CURSOR_MAX], unsigned *limit,
+                            unsigned *version) {
+    int seen_after = 0, seen_limit = 0, seen_version = 0;
+    after[0] = '\0';
+    *limit = 100;
+    *version = 1;
+    for (const char *p = query; p && *p;) {
+        const char *end = strchr(p, '&');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len >= 6 && memcmp(p, "after=", 6) == 0 && !seen_after) {
+            size_t size = len - 6;
+            if (size >= TASKLOG_TRACE_CURSOR_MAX)
+                return -1;
+            memcpy(after, p + 6, size);
+            after[size] = '\0';
+            seen_after = 1;
+        } else if (len >= 7 && len <= 9 && memcmp(p, "limit=", 6) == 0 && !seen_limit) {
+            unsigned count = 0;
+            for (size_t i = 6; i < len; i++) {
+                if (p[i] < '0' || p[i] > '9')
+                    return -1;
+                count = count * 10 + (unsigned)(p[i] - '0');
+            }
+            if (count < 1 || count > 100)
+                return -1;
+            *limit = count;
+            seen_limit = 1;
+        } else if (len == 9 && memcmp(p, "version=", 8) == 0 && !seen_version &&
+                   (p[8] == '1' || p[8] == '2')) {
+            *version = (unsigned)(p[8] - '0');
+            seen_version = 1;
+        } else {
+            return -1;
+        }
+        p = end ? end + 1 : NULL;
+    }
+    return 0;
+}
+
+static int h_trace_history_page(const http_request *req, http_response *resp, void *ud) {
+    runtime_ctx *ctx = ud;
+    if (!authz_ok(ctx, req, resp))
+        return 0;
+    if (strcmp(req->path, "/v1/trace/history/page") != 0) {
+        resp->status = 404;
+        http_resp_json(resp, "{\"error\":\"unknown trace page route\"}");
+        return 0;
+    }
+    char after[TASKLOG_TRACE_CURSOR_MAX];
+    unsigned limit, version;
+    char *page = NULL;
+    tasklog_trace_result result = trace_page_query(req->query, after, &limit, &version) == 0
+        ? tasklog_trace_page_version(ctx->tasklog, after, limit, version, &page) : TASKLOG_TRACE_CURSOR_INVALID;
+    switch (result) {
+    case TASKLOG_TRACE_PAGE_OK:
+        http_resp_json(resp, page);
+        free(page);
+        return 0;
+    case TASKLOG_TRACE_CURSOR_INVALID:
+        resp->status = 400;
+        http_resp_json(resp, "{\"code\":\"TRACE_CURSOR_INVALID\"}");
+        return 0;
+    case TASKLOG_TRACE_RECORD_LIMIT:
+        resp->status = 422;
+        http_resp_json(resp, "{\"code\":\"TRACE_RECORD_TOO_LARGE\"}");
+        return 0;
+    case TASKLOG_TRACE_CURSOR_ROTATED:
+    case TASKLOG_TRACE_CURSOR_TRUNCATED:
+    case TASKLOG_TRACE_CURSOR_CHANGED: {
+        const char *reason = result == TASKLOG_TRACE_CURSOR_ROTATED ? "rotated" :
+            result == TASKLOG_TRACE_CURSOR_TRUNCATED ? "truncated" : "changed";
+        resp->status = 409;
+        http_resp_appendf(resp, "{\"code\":\"TRACE_CURSOR_EXPIRED\",\"reason\":\"%s\"}", reason);
+        return 0;
+    }
+    default:
+        resp->status = 503;
+        http_resp_json(resp, "{\"code\":\"TRACE_JOURNAL_UNAVAILABLE\"}");
+        return 0;
+    }
 }
 
 static int h_routes(const http_request *req, http_response *resp, void *ud) {
@@ -7428,6 +7629,8 @@ int api_attach(runtime_ctx *ctx) {
     http_server_route(ctx->http, "POST", "/v1/memory/summary", h_memory_summary, ctx);
     http_server_route(ctx->http, "DELETE", "/v1/memory/summary", h_memory_summary, ctx);
     http_server_route(ctx->http, "GET", "/v1/memory", h_memory, ctx);
+    http_server_route(ctx->http, "POST", "/v1/memory/evolution-lessons", h_memory_evolution_lesson, ctx);
+    http_server_route(ctx->http, "POST", "/v1/memory/evolution-lessons/revoke", h_memory_evolution_lesson, ctx);
     http_server_route(ctx->http, "GET", "/v1/blackboard", h_blackboard, ctx);
     http_server_route(ctx->http, "POST", "/v1/blackboard", h_blackboard_put, ctx);
     http_server_route(ctx->http, "GET", "/v1/agents", h_agents, ctx);
@@ -7437,6 +7640,8 @@ int api_attach(runtime_ctx *ctx) {
     http_server_route(ctx->http, "DELETE", "/v1/agents/", h_agent_delete, ctx);
     http_server_route(ctx->http, "GET", "/v1/snapshots", h_snapshots, ctx);
     http_server_route(ctx->http, "POST", "/v1/snapshots/rollback", h_snapshot_rollback, ctx);
+    http_server_route_concurrent(ctx->http, "GET", EVOLVER_OVERVIEW_PATH, h_evolution_overview, ctx);
+    http_server_route(ctx->http, "GET", "/v1/trace/history/page", h_trace_history_page, ctx);
     http_server_route(ctx->http, "GET", "/v1/trace/history", h_trace_history, ctx);
     http_server_route(ctx->http, "GET", "/v1/trace", h_trace, ctx);
     http_server_route(ctx->http, "GET", "/v1/market/status", h_market_status, ctx);

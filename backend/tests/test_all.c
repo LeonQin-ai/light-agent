@@ -16,6 +16,7 @@
 #include "action/tools.h"
 #include "tx/tx.h"
 #include "llm/llm.h"
+#include "../src/llm/openai_internal.h"
 #include "retrieval/engine.h"
 #include "cognition/blackboard.h"
 #include "runtime/agent.h"
@@ -4047,6 +4048,18 @@ static void test_trace(void) {
     j = trace_json_task_limit(t, -1, 1);
     CHECK(j && strstr(j, "llm.plan") != NULL && strstr(j, "span-a") == NULL);
     free(j);
+    int64_t task_span = trace_begin_task(t, 55, "task.run");
+    int64_t older_step = trace_begin_task(t, 55, "tool.older");
+    int64_t latest_step = trace_begin_task(t, 55, "tool.file_read");
+    trace_span_context(t, latest_step, 2, task_span);
+    trace_end(t, older_step, 1);
+    trace_end(t, latest_step, 1);
+    trace_end(t, task_span, 1);
+    trace_task_usage(t, 55, 17, 0);
+    j = trace_json_task_limit(t, 55, 2);
+    CHECK(j && strstr(j, "task.run") && strstr(j, "tool.file_read") && !strstr(j, "tool.older"));
+    CHECK(j && strstr(j, "\"tokens_in\":17") && strstr(j, "\"tokens_out\":0") && strstr(j, "\"step_id\":2"));
+    free(j);
     trace_clear(t);
     CHECK(trace_count(t) == 0);
     /* #205: details survive persistence/filtering, remain valid UTF-8 and
@@ -6558,6 +6571,23 @@ static void test_flow(void) {
             CHECK(flow_run(&ctx, dag, 777, &ans, &trace) == 0);
             char *spans = trace_json_task(ctx.trace, 777);
             CHECK(spans && strstr(spans, "llm.plan") != NULL && strstr(spans, "tool.file_write") != NULL);
+            cJSON *flow_spans = spans ? cJSON_Parse(spans) : NULL, *span;
+            int first_node = 0, second_node = 0, correlated_tool = 0;
+            cJSON_ArrayForEach(span, flow_spans) {
+                const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(span, "name"));
+                if (name && strcmp(name, "workflow.step") == 0) {
+                    int step = (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(span, "step_id"));
+                    int id = (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(span, "id"));
+                    if (step == 1)
+                        first_node = id;
+                    else if (step == 2)
+                        second_node = id;
+                } else if (name && strcmp(name, "tool.file_write") == 0) {
+                    correlated_tool = (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(span, "parent_id"));
+                }
+            }
+            CHECK(first_node > 0 && second_node > 0 && first_node != second_node && correlated_tool == first_node);
+            cJSON_Delete(flow_spans);
             free(spans);
             prog = flow_progress_json(777);
             CHECK(prog && strstr(prog, "\"id\":\"a\"") && strstr(prog, "\"id\":\"b\"") &&
@@ -7534,7 +7564,24 @@ static void test_memory_runtime_bridge(void) {
     CHECK(rt != NULL && memory_runtime_count(rt) >= 1);
     a = rt ? memory_runtime_recall(rt, "session/A", "alpha verified", 4096) : NULL;
     CHECK(a && strstr(a, "ALPHA_VERIFIED"));
-    free(a); memory_runtime_free(rt);
+    free(a);
+    if (rt) {
+        const char lesson[] = "{\"run_id\":\"103\",\"category\":\"retirement_fixture\","
+                              "\"source_traces\":[\"trace-a\",\"trace-b\"],"
+                              "\"historical_result\":{\"category\":\"retirement_fixture\",\"observed\":3,\"recovered\":3}}";
+        const char request[] = "{\"run_id\":\"103\"}";
+        char id[MEM_ID_MAX], source[48];
+        snprintf(source, sizeof source, "test-producer-%lld", (long long)time_now_us());
+        CHECK(memory_runtime_ingest_lesson(rt, source, lesson, strlen(lesson), id, sizeof id) == MEMORY_EVOLVER_STORED);
+        a = memory_runtime_recall(rt, "global", "retirement_fixture", 4096);
+        CHECK(a && strstr(a, "historical replay for retirement_fixture failures"));
+        free(a);
+        CHECK(memory_runtime_revoke_lesson(rt, source, request, strlen(request), id, sizeof id) == MEMORY_EVOLVER_STORED);
+        a = memory_runtime_recall(rt, "global", "retirement_fixture", 4096);
+        CHECK(a && !strstr(a, "historical replay for retirement_fixture failures"));
+        free(a);
+    }
+    memory_runtime_free(rt);
 }
 
 typedef struct mmu_agent_fixture { int saw_private; } mmu_agent_fixture;
@@ -9021,6 +9068,51 @@ static void test_provider_model_context_metadata(void) {
 static void stream_accum(const char *delta, void *ud) {
     strbuf *sb = (strbuf *)ud;
     strbuf_append(sb, delta);
+}
+
+static void test_openai_deepseek_request(void) {
+    section("Official DeepSeek Flash native tool request policy");
+    static const char tools[] = "[{\"type\":\"function\",\"function\":{\"name\":\"evolved_workflow\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]";
+    static const struct {
+        const char *base, *model, *catalog, *requested_effort;
+        const char *thinking, *reasoning_effort;
+    } profiles[] = {
+        {"https://api.deepseek.com/v1", "deepseek-flash", tools, NULL, "disabled", NULL},
+        {"https://api.deepseek.com", "deepseek-flash", tools, "", "disabled", NULL},
+        {"https://api.deepseek.com/v1", "deepseek-flash", tools, "high", "enabled", "high"},
+        {"https://api.deepseek.com/v1", "deepseek-flash", tools, "none", "disabled", NULL},
+        {"https://api.deepseek.com/v1", "deepseek-flash", NULL, NULL, NULL, NULL},
+        {"https://api.deepseek.com/v1", "deepseek-flash", "[]", NULL, NULL, NULL},
+        {"https://api.deepseek.com/v1", "deepseek-flash", "{}", NULL, NULL, NULL},
+        {"https://api.deepseek.com/v1", "deepseek-v4-pro", tools, NULL, NULL, NULL},
+        {"https://api.deepseek.com/other", "deepseek-flash", tools, NULL, NULL, NULL},
+        {"https://api.deepseek.com.proxy.invalid/v1", "deepseek-flash", tools, NULL, NULL, NULL},
+        {"https://proxy.invalid/v1", "deepseek-flash", tools, "high", NULL, "high"},
+    };
+    for (size_t i = 0; i < sizeof profiles / sizeof *profiles; ++i) {
+        llm *route = llm_create("openai", profiles[i].base, NULL, profiles[i].model);
+        CHECK(route != NULL);
+        if (!route)
+            continue;
+        llm_request req = {.temperature = -1, .tools_json = profiles[i].catalog,
+                           .reasoning_effort = profiles[i].requested_effort};
+        char *body = openai_request_json(&req, route, i == 1);
+        cJSON *json = cJSON_Parse(body);
+        CHECK(cJSON_IsObject(json));
+        const cJSON *thinking = cJSON_GetObjectItemCaseSensitive(json, "thinking");
+        const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(thinking, "type"));
+        const char *effort = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "reasoning_effort"));
+        CHECK(profiles[i].thinking ? type && !strcmp(type, profiles[i].thinking) : thinking == NULL);
+        CHECK(profiles[i].reasoning_effort ? effort && !strcmp(effort, profiles[i].reasoning_effort) : effort == NULL);
+        if (profiles[i].catalog == tools) {
+            const char *choice = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "tool_choice"));
+            CHECK(choice && !strcmp(choice, "auto"));
+        }
+        cJSON_Delete(json);
+        free(body);
+        llm_destroy(route);
+    }
 }
 
 static void test_llm_adapters_http(void) {
@@ -10944,10 +11036,149 @@ static void test_crash_journal(void) {
     fs_remove("state-crash-journal-test/journal/tasks.jsonl"); fs_remove("state-crash-journal-test/journal"); fs_remove(root);
 }
 
+#ifdef _WIN32
+typedef struct retry_http_fixture {
+    HANDLE file;
+    int release_lock;
+    int queries;
+    int valid_request;
+    const char *response;
+    size_t position;
+} retry_http_fixture;
+
+static retry_http_fixture retry_fixture;
+
+static http_stream *retry_fixture_open(const char *base, const char *method, const char *path,
+                                       const char *body, const char *content_type, strmap *headers, int timeout) {
+    retry_http_fixture *fixture = &retry_fixture;
+    fixture->queries++;
+    fixture->position = 0;
+    fixture->valid_request = strcmp(base, "http://127.0.0.1:8085") == 0 && strcmp(method, "POST") == 0 &&
+        strcmp(path, "/v1/capabilities/retry-eligibility") == 0 && strcmp(content_type, "application/json") == 0 &&
+        strcmp(body, "{\"category\":\"tool\",\"idempotency_verified\":true,\"prior_retries\":0}") == 0 &&
+        !headers && timeout == 350;
+    if (fixture->release_lock) {
+        OVERLAPPED position = {0};
+        fixture->valid_request &= UnlockFileEx(fixture->file, 0, 64, 0, &position) != 0;
+    }
+    return (http_stream *)fixture;
+}
+
+static int retry_fixture_status(http_stream *stream) {
+    return stream ? 200 : 0;
+}
+
+static int retry_fixture_read(http_stream *stream, char *out, size_t capacity) {
+    retry_http_fixture *fixture = (retry_http_fixture *)stream;
+    size_t remaining = strlen(fixture->response + fixture->position);
+    size_t length = remaining < capacity ? remaining : capacity;
+    memcpy(out, fixture->response + fixture->position, length);
+    fixture->position += length;
+    return (int)length;
+}
+
+static void retry_fixture_close(http_stream *stream) { (void)stream; }
+
+static void test_evolver_native_retry(void) {
+    section("Evolver retries an interrupted file_read once");
+    char path[128], args[256];
+    snprintf(path, sizeof(path), "evolver-native-retry-%llu.txt", (unsigned long long)time_now_ms());
+    snprintf(args, sizeof(args), "{\"path\":\"%s\",\"offset_bytes\":3,\"max_bytes\":4}", path);
+    CHECK(fs_write_file(path, "0123456789", 10) == 0);
+    HANDLE file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE);
+    if (file == INVALID_HANDLE_VALUE) {
+        fs_remove(path);
+        return;
+    }
+    const char *previous = getenv("LIGHT_AGENT_EVOLVER_RETRY_URL");
+    char *previous_env = previous ? xstrdup(previous) : NULL;
+    const os_http_hooks *original = os_http_active();
+    os_http_hooks hooks = *original;
+    hooks.stream_open = retry_fixture_open;
+    hooks.stream_status = retry_fixture_status;
+    hooks.stream_read = retry_fixture_read;
+    hooks.stream_close = retry_fixture_close;
+    os_http_register(&hooks);
+    tool_registry *registry = tool_registry_new();
+    CHECK(tool_register(registry, tool_file_read()) == 0);
+    tool_ctx ctx = {0};
+    ctx.reg = registry;
+    ctx.trace = trace_new(16);
+    ctx.trace_task_id = 17;
+    const char *allow = "{\"retry_allowed\":true,\"release_id\":"
+                        "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}";
+    const char *deny = "{\"retry_allowed\":false,\"release_id\":null}";
+    struct case_data {
+        const char *base;
+        const char *answer;
+        int release_lock;
+        int queries;
+        int succeeds;
+    } cases[] = {
+        {"http://127.0.0.1:8085", allow, 1, 1, 1},
+        {"http://127.0.0.1:8085", allow, 0, 1, 0},
+        {"http://127.0.0.1:8085", deny, 1, 1, 0},
+        {"http://127.0.0.1:8085", "{\"retry_allowed\":true,\"release_id\":\"invalid\"}", 1, 1, 0},
+        {"http://127.0.0.1:8085", "{\"retry_allowed\":true,\"retry_allowed\":false}", 1, 1, 0},
+        {"http://localhost:8085", allow, 0, 0, 0},
+        {"", allow, 0, 0, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        struct case_data *test = &cases[i];
+        retry_fixture = (retry_http_fixture){file, test->release_lock, 0, 0, test->answer, 0};
+        _putenv_s("LIGHT_AGENT_EVOLVER_RETRY_URL", test->base);
+        OVERLAPPED position = {0};
+        CHECK(LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 64, 0, &position) != 0);
+        tool_result *result = tool_execute(registry, "file_read", args, &ctx);
+        CHECK(result && result->ok == test->succeeds);
+        CHECK(retry_fixture.queries == test->queries);
+        if (retry_fixture.queries)
+            CHECK(retry_fixture.valid_request);
+        if (result && result->ok)
+            CHECK(strstr(result->output, "\n3456") != NULL);
+        tool_result_free(result);
+        if (!retry_fixture.queries || !test->release_lock)
+            CHECK(UnlockFileEx(file, 0, 64, 0, &position) != 0);
+    }
+    _putenv_s("LIGHT_AGENT_EVOLVER_RETRY_URL", "http://127.0.0.1:8085");
+    retry_fixture.queries = 0;
+    tool_result *result = tool_execute(registry, "file_read", args, &ctx);
+    CHECK(result && result->ok && retry_fixture.queries == 0);
+    tool_result_free(result);
+    CHECK(trace_task_succeeded(ctx.trace, ctx.trace_task_id, "evolver.file_read.retry"));
+    CHECK(!trace_task_succeeded(ctx.trace, ctx.trace_task_id + 1, "evolver.file_read.retry"));
+    char *record = trace_json_task(ctx.trace, ctx.trace_task_id);
+    cJSON *spans = cJSON_Parse(record);
+    CHECK(cJSON_GetArraySize(spans) == 2);
+    for (int i = 0; i < cJSON_GetArraySize(spans); ++i) {
+        cJSON *span = cJSON_GetArrayItem(spans, i);
+        CHECK_STR(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(span, "name")), "evolver.file_read.retry");
+        CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(span, "status")) == (i == 0 ? 1 : -1));
+        CHECK(!cJSON_GetObjectItemCaseSensitive(span, "command") && !cJSON_GetObjectItemCaseSensitive(span, "result"));
+    }
+    cJSON_Delete(spans);
+    free(record);
+    trace_free(ctx.trace);
+    _putenv_s("LIGHT_AGENT_EVOLVER_RETRY_URL", previous_env ? previous_env : "");
+    free(previous_env);
+    tool_registry_free(registry);
+    os_http_register(original);
+    CloseHandle(file);
+    fs_remove(path);
+}
+#endif
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     if (argc == 2 && !strcmp(argv[1], "--windows-shell-routing")) {
         test_windows_shell_routing();
+        printf("%d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--evolver-native-retry")) {
+        test_evolver_native_retry();
         printf("%d passed, %d failed\n", g_pass, g_fail);
         return g_fail ? 1 : 0;
     }
@@ -11182,6 +11413,10 @@ int main(int argc, char **argv) {
         test_usage(); test_usage_concurrent_agents(); test_llm_adapters_http();
         printf("\n%d passed, %d failed\n", g_pass, g_fail); return g_fail ? 1 : 0;
     }
+    if (argc==2 && !strcmp(argv[1],"--openai-request")) {
+        test_openai_deepseek_request();
+        printf("\n%d passed, %d failed\n", g_pass, g_fail); return g_fail ? 1 : 0;
+    }
     if(argc==2 && !strcmp(argv[1],"--journal")) {
         test_tasklog(); printf("%d passed, %d failed\n",g_pass,g_fail); return g_fail?1:0;
     }
@@ -11257,6 +11492,9 @@ int main(int argc, char **argv) {
     test_utf8_paths();
     test_memory();
     test_snapshot_tx();
+#ifdef _WIN32
+    test_evolver_native_retry();
+#endif
     test_discovery_read_paths();
     test_existing_path_redaction();
     test_ssh_prompt_regex();
@@ -11356,6 +11594,7 @@ int main(int argc, char **argv) {
     test_provider_model_context_metadata();
     test_catalog_skills_run();
     test_audit();
+    test_openai_deepseek_request();
     test_llm_adapters_http();
     test_selected_model_routing();
     test_model_probe_lifecycle();

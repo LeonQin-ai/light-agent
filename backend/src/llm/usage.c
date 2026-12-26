@@ -154,6 +154,31 @@ long usage_completion_total(usage *u) {
     return v;
 }
 
+int usage_task_totals(usage *u, int64_t task_id, int64_t *tokens_in, int64_t *tokens_out) {
+    if (!u || task_id < 0 || !tokens_in || !tokens_out)
+        return 0;
+    int found = 0;
+    *tokens_in = *tokens_out = 0;
+    mutex_lock(&u->mtx);
+    const cJSON *row;
+    cJSON_ArrayForEach(row, u->breakdown) {
+        const cJSON *id = cJSON_GetObjectItemCaseSensitive(row, "task_id");
+        if (!cJSON_IsNumber(id) || id->valuedouble != (double)task_id)
+            continue;
+        double in = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(row, "prompt"));
+        double out = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(row, "completion")) +
+                     cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(row, "reasoning"));
+        if (!(in >= 0 && in <= 9007199254740991.0 && out >= 0 && out <= 9007199254740991.0) ||
+            *tokens_in > INT64_MAX - (int64_t)in || *tokens_out > INT64_MAX - (int64_t)out)
+            continue;
+        *tokens_in += (int64_t)in;
+        *tokens_out += (int64_t)out;
+        found = 1;
+    }
+    mutex_unlock(&u->mtx);
+    return found;
+}
+
 char *usage_json(usage *u) {
     cJSON *root = cJSON_CreateObject();
     cJSON *models = cJSON_CreateObject();

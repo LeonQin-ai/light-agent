@@ -13,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <direct.h>
+#include "../fs_read_page_internal.h"
 
 /* UTF-8 path -> malloc'd UTF-16 (caller frees); NULL on invalid input. Paths
  * arrive as UTF-8 (LLM args, HTTP bodies) but the ANSI Win32 APIs interpret
@@ -126,24 +127,16 @@ char *fs_read_file(const char *path) {
 
 char *fs_read_file_slice(const char *path, uint64_t offset, size_t max_bytes,
                          size_t *read_bytes, int *has_more) {
+    return fs_read_file_slice_retry(path, offset, max_bytes, read_bytes, has_more, NULL, NULL);
+}
+
+char *fs_read_file_slice_retry(const char *path, uint64_t offset, size_t max_bytes,
+                              size_t *read_bytes, int *has_more,
+                              fs_read_retry_check check, void *context) {
     wchar_t *w = fs_wpath(path);
     FILE *f = w ? _wfopen(w, L"rb") : NULL;
     free(w);
-    if (!f || max_bytes == (size_t)-1 || offset > INT64_MAX) {
-        if (f) fclose(f);
-        return NULL;
-    }
-    if (_fseeki64(f, (__int64)offset, SEEK_SET) != 0) { fclose(f); return NULL; }
-    char *buf = malloc(max_bytes + 2);
-    if (!buf) { fclose(f); return NULL; }
-    size_t got = fread(buf, 1, max_bytes + 1, f);
-    int error = ferror(f);
-    fclose(f);
-    if (error) { free(buf); return NULL; }
-    if (read_bytes) *read_bytes = got > max_bytes ? max_bytes : got;
-    if (has_more) *has_more = got > max_bytes;
-    buf[got > max_bytes ? max_bytes : got] = '\0';
-    return buf;
+    return read_file_page(f, offset, max_bytes, read_bytes, has_more, check, context);
 }
 
 int fs_write_file(const char *path, const void *data, size_t len) {

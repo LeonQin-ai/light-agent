@@ -101,6 +101,7 @@ void reasoning_set_task(reasoning *r, struct task *task);
 void reasoning_set_completion_prompt(reasoning *r, const char *prompt);
 /* Associate a Flow node's reasoning with its parent scheduler task. */
 void reasoning_set_trace_task_id(reasoning *r, int64_t task_id);
+void reasoning_set_trace_parent(reasoning *r, int64_t parent_span_id);
 reasoning *reasoning_new(const reasoning_config *cfg);
 /* Validate explicit acceptance JSON without inspecting task/answer prose. */
 int reasoning_acceptance_validate(const char *json);

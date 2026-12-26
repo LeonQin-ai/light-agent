@@ -19,6 +19,7 @@ typedef struct policy_engine policy_engine;
 typedef struct event_bus event_bus;
 typedef struct metrics metrics;
 struct router;
+struct trace;
 
 typedef struct tool_result {
     int ok;       /* 1 success, 0 failure/denied */
@@ -66,6 +67,8 @@ typedef struct tool_ctx {
     struct mcp_manager *mcp;       /* for MCP tools (may be NULL) */
     int credential_strict;
     ssh_run_auth *ssh_auth;        /* optional run-local rejection cache */
+    struct trace *trace;           /* optional native tool observations */
+    int64_t trace_task_id;
 } tool_ctx;
 
 tool_registry *tool_registry_new(void);

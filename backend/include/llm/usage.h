@@ -2,6 +2,7 @@
  * Thread-safe. Callers add prompt/completion token counts; the tracker keeps
  * per-model and global totals and renders them as JSON for the Models UI. */
 #pragma once
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,6 +26,8 @@ void usage_add_ex(usage *u, const char *model, long prompt_tokens, long completi
 
 long usage_prompt_total(usage *u);
 long usage_completion_total(usage *u);
+/* Returns 1 for recorded provider usage, 0 when unknown. Output includes reasoning. */
+int usage_task_totals(usage *u, int64_t task_id, int64_t *tokens_in, int64_t *tokens_out);
 /* JSON object: {models:{<model>:{prompt,completion,reasoning,calls}}, total:{prompt,completion,reasoning}} (caller frees). */
 char *usage_json(usage *u);
 

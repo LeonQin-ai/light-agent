@@ -1,6 +1,6 @@
 /* openai.c — OpenAI-compatible chat/completions adapter (also works with
  * Ollama, llama.cpp, vLLM, DeepSeek, Qwen-compatible gateways). */
-#include "llm/llm.h"
+#include "openai_internal.h"
 #include "llm/sse.h"
 #include "os/http.h"
 #include "os/os_time.h"
@@ -50,7 +50,7 @@ static int model_name_is_deepseek(const char *model) {
     return strstr(norm, "deepseek") != NULL;
 }
 
-static char *build_request_body(const llm_request *req, const llm *client, int stream) {
+char *openai_request_json(const llm_request *req, const llm *client, int stream) {
     const char *model = client->model;
     const char *base = client->base_url;
     const char *official = "https://api.deepseek.com";
@@ -110,8 +110,15 @@ static char *build_request_body(const llm_request *req, const llm *client, int s
         cJSON_AddNumberToObject(root, "temperature", req->temperature);
     if (req->max_tokens > 0)
         cJSON_AddNumberToObject(root, "max_tokens", req->max_tokens);
-    if (req->reasoning_effort && *req->reasoning_effort) {
-        const char *effort = req->reasoning_effort;
+    const char *effort = req->reasoning_effort;
+    /* Native tool rounds are rebuilt from observations rather than forwarded
+     * as provider-native thinking transcripts. Keep this official Flash route
+     * in ordinary tool mode by default, while honoring explicit reasoning. */
+    if ((!effort || !*effort) && deepseek &&
+        (base[host_len] == '\0' || !strcmp(base + host_len, "/v1")) &&
+        model && !strcmp(model, "deepseek-flash") && cJSON_HasObjectItem(root, "tools"))
+        effort = "none";
+    if (effort && *effort) {
         const int disabled = !strcmp(effort, "none");
         if (deepseek || (disabled && model_name_is_deepseek(model))) {
             cJSON *thinking = cJSON_AddObjectToObject(root, "thinking");
@@ -195,7 +202,7 @@ static char *normalize_base(const char *base, const char **path_out) {
 
 #include "native_preview.h"
 static int openai_chat(llm *llm, const llm_request *req, llm_response *resp) {
-    char *body = build_request_body(req, llm, req->preview && req->tools_json);
+    char *body = openai_request_json(req, llm, req->preview && req->tools_json);
     const char *path;
     char *base;
     strmap *hdrs = NULL;
@@ -336,7 +343,7 @@ static int openai_chat(llm *llm, const llm_request *req, llm_response *resp) {
 }
 
 static int openai_stream(llm *llm, const llm_request *req, llm_stream_cb cb, void *ud) {
-    char *body = build_request_body(req, llm, 1);
+    char *body = openai_request_json(req, llm, 1);
     const char *path;
     char *base;
     strmap *hdrs = NULL;

@@ -222,7 +222,7 @@ int policy_risk(const char *tool_name, const char *args_json) {
         base = 30;
     else if (strcmp(tool_name, "mcp") == 0)
         base = 35;
-    else if (strcmp(tool_name, "file_read") == 0)
+    else if (strcmp(tool_name, "file_read") == 0 || strcmp(tool_name, "evolved_workflow") == 0)
         base = 5;
     else
         base = 25;

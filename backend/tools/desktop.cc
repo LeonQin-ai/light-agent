@@ -45,7 +45,12 @@
 
 #include "WebView2.h"
 
+#ifdef LIGHT_AGENT_EVOLVER_BUNDLE
+static const int kPort = 18431;
+static std::wstring g_bundle_data;
+#else
 static const int kPort = 18300;
+#endif
 static const int kChromeHeight = 40;
 static UINT g_dpi = 96;
 static HWND g_caption_buttons[3] = {};
@@ -866,6 +871,9 @@ static void navigate_error() {
  * Returns process handle (caller closes) or NULL on failure. */
 static HANDLE spawn_server(const wchar_t *exe, const wchar_t *dir) {
     std::wstring log = std::wstring(dir) + L"\\light-agent-server.log";
+#ifdef LIGHT_AGENT_EVOLVER_BUNDLE
+    log = g_bundle_data + L"\\light-agent-server.log";
+#endif
 
     SECURITY_ATTRIBUTES sa;
     sa.nLength = sizeof(sa);
@@ -886,13 +894,19 @@ static HANDLE spawn_server(const wchar_t *exe, const wchar_t *dir) {
     si.hStdOutput = logf;
     si.hStdError = logf;
 
-    std::wstring cmdline = L"\"" + std::wstring(exe) + L"\" serve " +
-                           std::to_wstring(kPort);
+    std::wstring cmdline = L"\"" + std::wstring(exe) + L"\"";
+    const wchar_t *working_dir = dir;
+#ifdef LIGHT_AGENT_EVOLVER_BUNDLE
+    std::wstring workspace = g_bundle_data + L"\\workspace";
+    cmdline += L" --state ../light-agent";
+    working_dir = workspace.c_str();
+#endif
+    cmdline += L" serve " + std::to_wstring(kPort);
     wchar_t *cmd = new wchar_t[cmdline.size() + 1];
     wcscpy(cmd, cmdline.c_str());
 
     BOOL ok = CreateProcessW(exe, cmd, nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW, nullptr, dir, &si, &pi);
+                             CREATE_NO_WINDOW, nullptr, working_dir, &si, &pi);
     delete[] cmd;
     if (logf) CloseHandle(logf);
     if (!ok)
@@ -1197,6 +1211,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     std::wstring dir = exe_dir();
+#ifdef LIGHT_AGENT_EVOLVER_BUNDLE
+    wchar_t bundle_data[MAX_PATH];
+    DWORD bundle_length = GetEnvironmentVariableW(L"LIGHT_AGENT_BUNDLE_DATA", bundle_data, MAX_PATH);
+    if (!bundle_length || bundle_length >= MAX_PATH - 32) {
+        MessageBoxW(nullptr, L"请通过 Light Agent Evolver 快捷方式启动。", L"Light Agent Evolver", MB_ICONERROR);
+        return 1;
+    }
+    g_bundle_data = bundle_data;
+#endif
     auto dragon_asset = [&dir](const wchar_t *name) {
         const auto installed = dir + L"\\" + name;
         return GetFileAttributesW(installed.c_str()) != INVALID_FILE_ATTRIBUTES
@@ -1257,6 +1280,9 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                     L"light-agent", MB_ICONERROR);
         return 1;
     }
+#ifdef LIGHT_AGENT_EVOLVER_BUNDLE
+    SetWindowTextW(g_hwnd, L"Light Agent Evolver");
+#endif
     /* Windows 11 adds a DWM border even to a custom thick-frame window.
      * Disable that border while retaining resize/snap hit testing. */
     HMODULE dwm=LoadLibraryW(L"dwmapi.dll");
@@ -1314,6 +1340,9 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         L"SmartScreen,DeviceBoundSessions,LocalNetworkAccess");
     /* UDF: %APPDATA%\<exe name>, same location the previous builds used */
     wchar_t udf[MAX_PATH];
+#ifdef LIGHT_AGENT_EVOLVER_BUNDLE
+    wcscpy(udf, (g_bundle_data + L"\\WebView2").c_str());
+#else
     {
         char appdata[MAX_PATH];
         DWORD n = GetEnvironmentVariableA("APPDATA", appdata, MAX_PATH);
@@ -1324,6 +1353,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
             wcscpy(udf, dir.c_str());
         }
     }
+#endif
 
     EnvHandler *eh = new EnvHandler();
     hr = g_create_env(true, 0 /*installed*/, udf, &opts, eh);
