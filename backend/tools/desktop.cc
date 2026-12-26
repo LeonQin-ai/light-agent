@@ -1210,6 +1210,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+#ifndef LIGHT_AGENT_EVOLVER_BUNDLE
+    // Standalone and Evolver can launch this same desktop. Never let a
+    // second shell start another writer against the same state directory.
+    HANDLE instance = CreateMutexW(nullptr, FALSE, L"Local\\LightAgent-Desktop-18300");
+    if (!instance || GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (instance) CloseHandle(instance);
+        MessageBoxW(nullptr, L"Light Agent 已打开，请使用现有窗口。", L"Light Agent", MB_OK);
+        return 1;
+    }
+    // Keep the handle until this process exits, including crash recovery.
+#endif
     std::wstring dir = exe_dir();
 #ifdef LIGHT_AGENT_EVOLVER_BUNDLE
     wchar_t bundle_data[MAX_PATH];

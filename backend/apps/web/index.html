@@ -3867,7 +3867,12 @@ async function loadMcp(){
 
 function mcpToolState(connection) {
   const available = connection.connected && connection.tools > 0;
-  const label = available ? '可用' : connection.connected ? '已连接，未发现工具' : '未连接或尚未发现';
+  const states = {timeout:'启动超时，可重试发现工具', deferred:'启动时间已用完，等待按需发现',
+                  init_failed:'初始化失败，请测试启动命令', list_failed:'已连接，读取工具清单失败'};
+  const oldPreset = connection.command === 'npx' && /@modelcontextprotocol\/server-(?:fetch|sqlite)\b/.test(connection.args || '');
+  const label = available ? '可用' : oldPreset ? '旧版 npm 包无效，请从工具广场重新配置 Python 服务' :
+    (Object.hasOwn(states, connection.discovery) ? states[connection.discovery] :
+      connection.connected ? '已连接，未发现工具' : '尚未发现工具');
   const names = Array.isArray(connection.tool_names) ? connection.tool_names : [];
   const status = '<span class="' + (available ? 'ok' : 'muted') + '">' + label + '</span>';
   if (!names.length) return status;
@@ -4035,7 +4040,7 @@ async function loadDashboard(){
     const tot = usg.obj && usg.obj.total ? usg.obj.total : {prompt:0, completion:0};
     const cells = st.querySelectorAll('.stat .num');
     if(cells.length >= 7){
-      cells[0].textContent = '3.8.0';
+      cells[0].textContent = '3.8.1';
       cells[1].textContent = provider;
       cells[2].textContent = agents;
       cells[3].textContent = wmem;

@@ -10,7 +10,7 @@
 ;   ISCC.exe tools/setup.iss
 
 #define MyAppName "light-agent"
-#define MyAppVersion "3.8.0"
+#define MyAppVersion "3.8.1"
 #define MyAppPublisher "light-agent"
 #define MyAppExeName "light-agent-desktop.exe"
 
@@ -47,6 +47,7 @@ Source: "..\build\light-agent.exe";         DestDir: "{app}"; DestName: "light-a
 Source: "..\build\light-agent-desktop.exe"; DestDir: "{app}";                                   Flags: ignoreversion
 Source: "..\dist\light-agent.ico";         DestDir: "{app}";                                   Flags: ignoreversion
 Source: "..\dist\light-agent-logo.ico";          DestDir: "{app}";                                   Flags: ignoreversion
+Source: "..\dist\light-agent-logo.ico";          DestDir: "{app}";                                   DestName: "light-agent-{#MyAppVersion}.ico"; Flags: ignoreversion
 Source: "..\assets\light-agent-pet.png";          DestDir: "{app}";                                   Flags: ignoreversion
 Source: "..\assets\light-agent-pet-thinking.png"; DestDir: "{app}";                                   Flags: ignoreversion
 Source: "..\assets\dragon-girl.gif"; DestDir: "{app}"; Flags: ignoreversion
@@ -55,8 +56,8 @@ Source: "..\assets\dragon-girl-pet.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md";                DestDir: "{app}"; DestName: "README.txt";           Flags: ignoreversion
 
 [Icons]
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\light-agent-logo.ico"; WorkingDir: "{app}"
-Name: "{group}\{#MyAppName}";       Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\light-agent-logo.ico"; WorkingDir: "{app}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\light-agent-{#MyAppVersion}.ico"; WorkingDir: "{app}"
+Name: "{group}\{#MyAppName}";       Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\light-agent-{#MyAppVersion}.ico"; WorkingDir: "{app}"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent

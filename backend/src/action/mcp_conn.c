@@ -34,6 +34,7 @@
 typedef struct mcp_session {
     proc_popen *proc; /* stdio child (NULL until first use / http) */
     int initialized;      /* handshake completed */
+    const char *discovery; /* fixed status codes only, never server messages */
     cJSON *tools;         /* cached tools/list array (owned) */
 } mcp_session;
 
@@ -73,6 +74,7 @@ static void sess_clear(mcp_session *s) {
     }
 
     s->initialized = 0;
+    s->discovery = NULL;
 }
 
 mcp_manager *mcp_manager_new(void) {
@@ -623,6 +625,7 @@ static int ensure_initialized(mcp_manager *m, size_t idx, int tmo) {
     cJSON_AddStringToObject(ci, "version", MCP_CLIENT_VERSION);
     result = rpc(m, idx, "initialize", params, id, &err, tmo);
     if (!result) {
+        s->discovery = err && strstr(err, "timeout") ? "timeout" : "init_failed";
         fprintf(stderr, "mcp: initialize %s failed: %s\n", m->items[idx].name, err ? err : "?");
         free(err);
         return -1;
@@ -631,6 +634,7 @@ static int ensure_initialized(mcp_manager *m, size_t idx, int tmo) {
     cJSON_Delete(result);
     if (strcmp(m->items[idx].transport ? m->items[idx].transport : "http", "stdio") == 0)
         send_notification_stdio(m, idx, "notifications/initialized");
+    s->discovery = NULL;
     s->initialized = 1;
     return 0;
 }
@@ -827,6 +831,7 @@ static int sync_server(mcp_manager *m, struct tool_registry *reg, size_t i, int 
     if (ensure_initialized(m, i, tmo) != 0)
         return 0;
     const cJSON *tools = fetch_tools(m, i, tmo);
+    m->sess[i].discovery = tools ? NULL : "list_failed";
     if (!tools)
         return 0;
     const char *srv = m->items[i].name;
@@ -943,6 +948,7 @@ int mcp_manager_sync_tools(mcp_manager *m, struct tool_registry *reg) {
     for (size_t i = 0; i < m->count; i++) {
         int tmo = budget_left < MCP_BOOTSTRAP_TIMEOUT_MS ? (int)budget_left : MCP_BOOTSTRAP_TIMEOUT_MS;
         if (tmo <= 0) {
+            if (!m->sess[i].initialized && !m->sess[i].discovery) m->sess[i].discovery = "deferred";
             log_warn("mcp: boot sync budget exhausted, skipping '%s' "
                          "(use on-demand discovery to register tools)",
                          m->items[i].name);
@@ -1038,6 +1044,7 @@ char *mcp_manager_json(mcp_manager *m) {
         mcp_session *s = &m->sess[i];
         cJSON_AddNumberToObject(o, "tools", s->tools ? cJSON_GetArraySize(s->tools) : 0);
         cJSON_AddBoolToObject(o, "connected", s->initialized ? 1 : 0);
+        if (s->discovery) cJSON_AddStringToObject(o, "discovery", s->discovery);
         cJSON *names = cJSON_AddArrayToObject(o, "tool_names");
         cJSON *entry;
         cJSON_ArrayForEach(entry, s->tools) {

@@ -10809,6 +10809,28 @@ static void test_local_model(void) {
     fs_remove(root);
 }
 
+static void test_live_skill_inventory(void) {
+    config cfg={0}; runtime_ctx ctx;
+    cfg.state_root="state-test/inventory";cfg.workspace="state-test";cfg.provider="mock";
+    fs_mkdirs(cfg.state_root);
+    if(init(&ctx,&cfg)!=0){CHECK(0);return;}
+    skill item={"inventory-example","Dynamic skill fixture","prompt","test",""};
+    CHECK(skill_register(ctx.skills,&item)==0);
+    const char *questions[]={"你有哪些技能","你有啥技能？","请列出所有技能列表","/skills"};
+    for(size_t i=0;i<sizeof(questions)/sizeof(*questions);i++){
+        char *answer=NULL;
+        CHECK(reasoning_run(ctx.reasoning,questions[i],&answer)==0);
+        CHECK(answer && strstr(answer,"inventory-example") && strstr(answer,"Dynamic skill fixture"));
+        free(answer);
+    }
+    CHECK(skill_unregister(ctx.skills,"inventory-example")==0);
+    char *answer=NULL;
+    CHECK(reasoning_run(ctx.reasoning,"你有哪些技能",&answer)==0);
+    CHECK(answer && !strstr(answer,"inventory-example"));
+    free(answer);
+    runtime_shutdown(&ctx);
+}
+
 static void test_skill_live_discovery(void) {
     printf("\n[test_skill_live_discovery]\n");
     const char *root = "state-skill-live-test";
@@ -11450,7 +11472,7 @@ int main(int argc, char **argv) {
         printf("%d passed, %d failed\n",g_pass,g_fail); return g_fail ? 1:0;
     }
     if (argc==2 && !strcmp(argv[1],"--skills")) {
-        test_skills(); test_skill_args(); test_skill_live_discovery(); test_skill_registration_tool(); test_prompt_skill_handoff();
+        test_skills(); test_skill_args(); test_live_skill_inventory(); test_skill_live_discovery(); test_skill_registration_tool(); test_prompt_skill_handoff();
         printf("\n%d passed, %d failed\n", g_pass, g_fail);
         return g_fail ? 1 : 0;
     }
@@ -11546,7 +11568,7 @@ int main(int argc, char **argv) {
     test_usage(); test_usage_concurrent_agents();
     test_registry();
     test_skills();
-    test_skill_live_discovery(); test_skill_registration_tool(); test_prompt_skill_handoff();
+    test_live_skill_inventory(); test_skill_live_discovery(); test_skill_registration_tool(); test_prompt_skill_handoff();
     test_local_dropins();
     test_skill_args();
     test_caps_gate();

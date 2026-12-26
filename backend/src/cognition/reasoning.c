@@ -2891,6 +2891,57 @@ static char *planning_images(reasoning *r, char **note_out) {
     char *text=cJSON_GetArraySize(all)?cJSON_PrintUnformatted(all):NULL;
     cJSON_Delete(all);return text;
 }
+/* Only standalone inventory questions. Requests that mention a skill and
+ * ask us to do work still need a plan. Never run skills to enumerate them. */
+static char *skill_inventory(reasoning *r) {
+    if (!r->last_prompt || !r->skills || r->round_idx != 1 || r->prog_llm_calls != 0) return NULL;
+    const char *q = r->last_prompt + strspn(r->last_prompt, " \t\r\n");
+    const char *prefix[] = {"请问", "请", "你", "当前", "现在", "已安装", "已注册", "会", "有", "列出", "一下", "所有"};
+    for (size_t i = 0; i < sizeof(prefix)/sizeof(*prefix); i++) {
+        size_t len = strlen(prefix[i]);
+        if (!strncmp(q,prefix[i],len)) q += len;
+    }
+    const char *forms[] = {"哪些技能","什么技能","啥技能","技能列表","技能清单","/skills"};
+    int matched = 0;
+    for (size_t i=0;i<sizeof(forms)/sizeof(*forms);i++) {
+        size_t len = strlen(forms[i]);
+        if (strncmp(q,forms[i],len)) continue;
+        const char *tail = q+len;
+        if (!strncmp(tail,"？",strlen("？"))) tail+=strlen("？");
+        matched = !tail[strspn(tail,"? \t\r\n")];
+        break;
+    }
+    if (!matched) return NULL;
+    const tool *entry = tool_find(r->tools,"skill");
+    if (!entry || !tool_is_available(r->tools,entry) ||
+        (r->policy && policy_check(r->policy,"skill","{}",NULL)==POLICY_DENY))
+        return xstrdup("当前会话未开放技能工具。");
+    skill_registry_refresh(r->skills);
+    char *json = skill_list_json(r->skills);
+    cJSON *items = json ? cJSON_Parse(json) : NULL;
+    free(json);
+    if (!cJSON_IsArray(items)) { cJSON_Delete(items); return NULL; }
+    strbuf answer; strbuf_init(&answer);
+    int count=cJSON_GetArraySize(items);
+    strbuf_appendf(&answer,"我是 Light Agent，当前实例已注册 %d 个技能。",count);
+    for (int i=0;i<count && i<50;i++) {
+        cJSON *item=cJSON_GetArrayItem(items,i);
+        const char *name=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item,"name"));
+        const char *desc=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item,"description"));
+        strbuf_appendf(&answer,"\n- %s",name?name:"");
+        if (desc && *desc) {
+            size_t n=strcspn(desc,"\r\n");
+            if (n>180) n=180;
+            while (n && !str_utf8_valid_n(desc,(long long)n)) n--;
+            if(n) strbuf_appendf(&answer," · %.*s%s",(int)n,desc,desc[n]?"…":"");
+        }
+    }
+    if(count>50) strbuf_append(&answer,"\n仅展示前 50 项，完整清单可在技能页查看。");
+    strbuf_append(&answer,"\n内置工具与 MCP 连接单独管理，不计入技能数。");
+    cJSON_Delete(items);
+    return strbuf_detach(&answer);
+}
+
 /* REASON: ask the LLM for a plan (JSON array of actions, or plain text). */
 static int h_reason(state_machine *sm, void *ud, const char *input, char **out) {
     reasoning *r = ud;
@@ -2905,6 +2956,13 @@ static int h_reason(state_machine *sm, void *ud, const char *input, char **out) 
     r->denied_actions = 0;
     r->prog_tool[0] = 0;
     progress_emit(r, "preparing_context");
+    char *inventory = skill_inventory(r);
+    if (inventory) {
+        r->planner_native_end_turn=1;
+        r->completion_candidate_seen=1;
+        *out=inventory;
+        return 0;
+    }
     compact_observations(r);
     aug = build_context(r, input);
     if (!r->llm) {
