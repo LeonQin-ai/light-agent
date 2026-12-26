@@ -7,7 +7,7 @@
  */
 #pragma once
 
-#define CAGENT_VERSION "3.7.0"
+#define CAGENT_VERSION "3.8.0"
 
 /* --- feature / platform helpers --- */
 #if defined(_WIN32) || defined(_WIN64)
