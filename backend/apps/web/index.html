@@ -2662,6 +2662,34 @@ function evolutionChangeDetails(strategy, change){
   </section>`;
 }
 
+let retryReady=false, retryBusy=false, retryHint='';
+function enableFileRetry(){
+  if(!retryReady || retryBusy || evolutionOverview?.runtime_retry?.active) return;
+  retryBusy=true;
+  retryHint='请在桌面确认窗口中选择是否继续。';
+  renderEvolution();
+  window.chrome.webview.postMessage('retry:verify');
+}
+function initRetryButton(){
+  const bridge=window.chrome?.webview;
+  if(!bridge?.postMessage || !bridge.addEventListener) return;
+  bridge.addEventListener('message',async ({data})=>{
+    if(typeof data!=='string'||!data.startsWith('retry:'))return;
+    retryReady=true;
+    retryBusy=data==='retry:running';
+    retryHint=({'retry:running':'正在验证文件锁恢复、评估样本并签名，请稍候。','retry:history':'已有发布或回退记录，请检查发布历史。未覆盖原有决定。','retry:failed':'验证或发布未通过。请检查本机服务和数据目录权限后重试。','retry:cancel':'已取消，未改变设置。'})[data]||'';
+    if(data==='retry:success'){
+      retryBusy=true;
+      retryHint='正在核对生效状态…';
+      if(evolutionRequest) await evolutionRequest;
+      await loadEvolution();
+      retryBusy=false;
+      retryHint=evolutionOverview?.runtime_retry?.active?'':'未确认生效，请刷新后查看。';
+    }
+    renderEvolution();
+  });
+  bridge.postMessage('retry:query');
+}
 function evolutionRuntimeDetails(retry){
   const enabled = retry?.active === true;
   const rollout = enabled ? retry.rollout : null;
@@ -2674,6 +2702,9 @@ function evolutionRuntimeDetails(retry){
   return `<section class="card evolution-runtime" data-active="${enabled}" aria-labelledby="evolution-runtime-title">
     <div class="evolution-panel-head"><h2 id="evolution-runtime-title">文件读取自动重试</h2><span class="evolution-status">${enabled ? '已开启' : '尚未开启'}</span></div>
     ${provenance}<p class="evolution-caption">${description}</p>${evidence}
+    ${enabled ? '' : retryReady ? `<div><button type="button" id="retry-enable" ${retryBusy?'disabled':''} onclick="enableFileRetry()">${retryBusy?'验证中…':'验证并开启'}</button></div>
+    <div role="status" class="evolution-caption">${esc(retryHint || '仅使用临时文件测试，验证通过后生效。')}</div>` :
+    '<p class="evolution-caption">请从新版 Light Agent Evolver 桌面入口打开，或使用开始菜单中的「验证并启用文件读取重试」。</p>'}
   </section>`;
 }
 
@@ -2770,7 +2801,7 @@ function renderEvolution(){
   const box = $('evolution-details');
   if(!box) return;
   box.setAttribute('aria-busy', String(!overview));
-  const modelKey = JSON.stringify(overview);
+  const modelKey = JSON.stringify([overview,retryReady,retryBusy,retryHint]);
   if(box.dataset.snapshot === modelKey) return;
   box.dataset.snapshot = modelKey;
   if(!connected){
@@ -4040,7 +4071,7 @@ async function loadDashboard(){
     const tot = usg.obj && usg.obj.total ? usg.obj.total : {prompt:0, completion:0};
     const cells = st.querySelectorAll('.stat .num');
     if(cells.length >= 7){
-      cells[0].textContent = '3.8.1';
+      cells[0].textContent = '3.8.2';
       cells[1].textContent = provider;
       cells[2].textContent = agents;
       cells[3].textContent = wmem;
@@ -8609,6 +8640,7 @@ setInterval(pingServer, 8000);
 setInterval(() => { for(const {entry} of CHAT_ENTRIES.values()) if(entry.pending) chatProgressClock(entry); }, 1000);
 setInterval(() => { if(current === 'trace' && !document.hidden) loadTrace(); }, 3000);
 setInterval(() => { if((current === 'agents' || current === 'flow') && !document.hidden) refreshFlowTaskProgress(); }, 2000);
+initRetryButton();
 setInterval(() => { if(!document.hidden) loadEvolution(); }, 10000);
 document.addEventListener('visibilitychange', () => { if(!document.hidden) loadEvolution(); });
 

@@ -10,7 +10,7 @@
 ;   ISCC.exe tools/setup.iss
 
 #define MyAppName "light-agent"
-#define MyAppVersion "3.8.1"
+#define MyAppVersion "3.8.2"
 #define MyAppPublisher "light-agent"
 #define MyAppExeName "light-agent-desktop.exe"
 

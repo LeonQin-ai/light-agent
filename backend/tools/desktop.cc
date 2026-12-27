@@ -418,6 +418,39 @@ static void set_task_pet_enabled(bool enabled) {
     publish_task_pet_state();
 }
 
+static bool retry_button = false, retry_pending = false;
+static const UINT_PTR kRetryTimer = 0x5281;
+static void retry_message(const wchar_t *text) {
+    if (g_web) g_web->PostWebMessageAsString(text);
+}
+static void request_retry() {
+    if (!retry_button || retry_pending) return;
+    if (MessageBoxW(g_hwnd, L"将使用临时文件验证锁冲突恢复。通过评估后，允许符合条件的普通文件读取最多重试一次。是否继续？",
+                    L"验证并开启文件读取自动重试", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+        retry_message(L"retry:cancel"); return;
+    }
+    DWORD n = 0;
+    if (!SetTimer(g_hwnd, kRetryTimer, 250, nullptr) ||
+        !WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "V", 1, &n, nullptr) || n != 1) {
+        KillTimer(g_hwnd,kRetryTimer);
+        retry_message(L"retry:failed"); return;
+    }
+    retry_pending = true;
+    retry_message(L"retry:running");
+}
+static void poll_retry() {
+    DWORD count=0;
+    HANDLE input=GetStdHandle(STD_INPUT_HANDLE);
+    char result='F';
+    if (PeekNamedPipe(input,nullptr,0,nullptr,&count,nullptr)) {
+        if (!count) return;
+        if (!ReadFile(input,&result,1,&count,nullptr) || count!=1) result='F';
+    }
+    KillTimer(g_hwnd,kRetryTimer);
+    retry_pending=false;
+    retry_message(result=='S' ? L"retry:success" : result=='H' ? L"retry:history" : L"retry:failed");
+}
+
 class TaskPetHandler final : public ICoreWebView2WebMessageReceivedEventHandler {
     LONG refs_ = 1;
 public:
@@ -440,6 +473,9 @@ public:
         LPWSTR source = nullptr, message = nullptr;
         if (SUCCEEDED(args->get_Source(&source)) && source && g_url_main == source &&
             SUCCEEDED(args->TryGetWebMessageAsString(&message)) && message) {
+            if (!wcscmp(message,L"retry:query") && retry_button)
+                retry_message(retry_pending ? L"retry:running" : L"retry:ready");
+            if (!wcscmp(message,L"retry:verify")) request_retry();
             if (g_task_pet && !IsWindow(g_task_pet)) g_task_pet = nullptr;
             if (!wcscmp(message, L"task-pet:classic") || !wcscmp(message, L"task-pet:dragon")) {
                 g_task_pet_use_dragon = !wcscmp(message, L"task-pet:dragon");
@@ -1189,6 +1225,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_TIMER:
+        if (wp == kRetryTimer) { poll_retry(); return 0; }
         if (wp == kStartupFinishTimer) {
             KillTimer(hwnd, kStartupFinishTimer);
             navigate_main();
@@ -1210,6 +1247,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    wchar_t flag[2]={};
+    retry_button=GetEnvironmentVariableW(L"LIGHT_AGENT_RETRY_BUTTON",flag,2)==1 && flag[0]==L'1' &&
+        GetFileType(GetStdHandle(STD_INPUT_HANDLE))==FILE_TYPE_PIPE &&
+        GetFileType(GetStdHandle(STD_OUTPUT_HANDLE))==FILE_TYPE_PIPE;
+    if(retry_button){
+        SetEnvironmentVariableW(L"LIGHT_AGENT_RETRY_BUTTON",nullptr);
+        SetHandleInformation(GetStdHandle(STD_INPUT_HANDLE),HANDLE_FLAG_INHERIT,0);
+        SetHandleInformation(GetStdHandle(STD_OUTPUT_HANDLE),HANDLE_FLAG_INHERIT,0);
+    }
 #ifndef LIGHT_AGENT_EVOLVER_BUNDLE
     // Standalone and Evolver can launch this same desktop. Never let a
     // second shell start another writer against the same state directory.
